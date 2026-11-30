@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.lopix.dropi.wear"
+    namespace = "dev.lopix.daymote.wear"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.lopix.dropi.wear"
+        applicationId = "dev.lopix.daymote.wear"
         minSdk = 31
         targetSdk = 35
         versionCode = 1

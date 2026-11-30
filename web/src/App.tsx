@@ -41,7 +41,7 @@ export function App() {
     navigator.serviceWorker.register('/sw.js')
       .then(() => navigator.serviceWorker.ready)
       .then(() => setShellMessage('The offline app shell is ready on this device.'))
-      .catch(() => setShellMessage('The offline app shell could not be installed. Open DropI online and reload to try again.'))
+      .catch(() => setShellMessage('The offline app shell could not be installed. Open Daymote online and reload to try again.'))
   }, [])
   async function connect(token: string, credential: string) {
     const next = await openSession(token, credential)
@@ -67,7 +67,7 @@ export function App() {
   }
   return <div className="app">
     <header><div className="mast">
-      <span className="brand"><Mark />DropI</span>
+      <span className="brand"><Mark />Daymote</span>
       <nav aria-label="Workspace">{(['Capture', 'Inbox'] as const).map(item =>
         <button key={item} aria-current={item === view ? 'page' : undefined} onClick={() => setView(item)}>
           <Icon name={item === 'Capture' ? 'capture' : 'inbox'} />{item}
@@ -84,9 +84,9 @@ export function App() {
         <button className="primary" onClick={signOut} disabled={busy}>{busy ? 'Signing out…' : 'Confirm sign out'}</button>
         <button autoFocus disabled={busy} onClick={() => setConfirm(false)}>Stay signed in</button></section>}
       {!session ? <SignIn onLogin={connect}/> : <Workspace key={session.generation} session={session} scratch={scratch.current} online={online} view={view} expire={expire} goInbox={() => setView('Inbox')}/>}
-      <details className="help"><summary>Installation &amp; offline capture</summary><p>Open DropI online once on HTTPS or localhost. Use your browser’s install option when offered. On iPhone, open Safari’s Share menu, choose Add to Home Screen, enable Open as Web App if shown, then tap Add.</p>
-        <p>In a signed-in tab, Save drop keeps a copy on this device until the server confirms it. Return to DropI or select Retry sync when connected. A new tab or expired session needs an online sign-in with the same owner credential. Clearing site data removes pending drops.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
+      <details className="help"><summary>Installation &amp; offline capture</summary><p>Open Daymote online once on HTTPS or localhost. Use your browser’s install option when offered. On iPhone, open Safari’s Share menu, choose Add to Home Screen, enable Open as Web App if shown, then tap Add.</p>
+        <p>In a signed-in tab, Save drop keeps a copy on this device until the server confirms it. Return to Daymote or select Retry sync when connected. A new tab or expired session needs an online sign-in with the same owner credential. Clearing site data removes pending drops.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
     </main>
-    <footer><span className="footer-mark">DropI</span><span>Private thought capture</span></footer>
+    <footer><span className="footer-mark">Daymote</span><span>Private thought capture</span></footer>
   </div>
 }

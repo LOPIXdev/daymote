@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.lopix.dropi.nativecapture"
+    namespace = "dev.lopix.daymote.nativecapture"
     compileSdk = 35
     defaultConfig {
         minSdk = 31

@@ -2,6 +2,8 @@
 
 Opened in SP1.1. Entries are pending for Daymote finalization and carry forward relevant gaps from the pinned [DropI SF.4 release record](https://github.com/LOPIXdev/dropI/blob/6b326a4ae2beeabe2a2076abf0aecc4869c60ddb/docs/release-v0.1.md). All evidence in the DropI column describes predecessor behavior. SP1.1 ran source import checks only. Finalization checks use authorized Daymote infrastructure and synthetic data. Required automated failures and known security or data-loss blockers stay in the active step until resolved.
 
+SP1.2 established independent app IDs, storage namespaces and loopback ports. The open device and release checks below apply to fresh Daymote installs and enrollment on the authorized Daymote origin. Their finalization status is unchanged.
+
 | ID and origin | Surface | Recorded DropI evidence | Open Daymote check and risk | Finalization evidence required |
 | --- | --- | --- | --- | --- |
 | DQA-001 · SP1.1 / SF.3–SF.4 | Galaxy Watch8 | Turkish system speech reached review and Pending. Unstable wireless ADB and the absence of an attributable server acknowledgement left direct delivery unverified. Manual WorkManager retry had instrumentation evidence. | Standalone sync, retained offline text, retry and provider behavior could differ on a physical watch. | With phone relay unavailable, deliver one synthetic text and one dictated item to the authorized Daymote origin over the watch's own network. Verify scoped pending retention across offline relaunch, retry and one acknowledgement per item. Record online and offline speech separately. |

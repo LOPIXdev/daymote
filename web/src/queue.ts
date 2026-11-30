@@ -5,7 +5,7 @@ export type Queued = { owner: string, drop: Capture, blocked?: string }
 
 async function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open('dropi.pending', 1)
+    const open = indexedDB.open('daymote.pending', 1)
     open.onupgradeneeded = () => {
       const store = open.result.createObjectStore('creates', { keyPath: ['owner', 'drop.id'] })
       store.createIndex('owner', 'owner')

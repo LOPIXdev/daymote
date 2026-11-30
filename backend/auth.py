@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request, Response
 
-SESSION_COOKIE = "dropi_session"
+SESSION_COOKIE = "daymote_session"
 SESSION_SECONDS = 12 * 60 * 60
 API_PREFIX = "/api/v1"
 SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}")
@@ -25,20 +25,20 @@ class Settings:
 
     @classmethod
     def from_environment(cls) -> "Settings":
-        owner = required_secret("DROPI_OWNER_SECRET")
-        device = required_secret("DROPI_DEVICE_TOKEN")
+        owner = required_secret("DAYMOTE_OWNER_SECRET")
+        device = required_secret("DAYMOTE_DEVICE_TOKEN")
         if secret_matches(owner, device):
-            raise RuntimeError("DropI owner and device credentials must be distinct.")
-        cookie_mode = os.environ.get("DROPI_SECURE_COOKIE", "true")
+            raise RuntimeError("Daymote owner and device credentials must be distinct.")
+        cookie_mode = os.environ.get("DAYMOTE_SECURE_COOKIE", "true")
         if cookie_mode not in {"true", "false"}:
-            raise RuntimeError("DROPI_SECURE_COOKIE must be true or false.")
+            raise RuntimeError("DAYMOTE_SECURE_COOKIE must be true or false.")
         secure = cookie_mode == "true"
-        origin = os.environ.get("DROPI_WEB_ORIGIN", "" if secure else "http://127.0.0.1:5173")
+        origin = os.environ.get("DAYMOTE_WEB_ORIGIN", "" if secure else "http://127.0.0.1:18471")
         if not valid_origin(origin, secure):
-            raise RuntimeError("DROPI_WEB_ORIGIN must be an HTTPS origin or an HTTP loopback origin in local mode.")
-        db_path = os.environ.get("DROPI_DB_PATH", "./data/dropi.sqlite3")
+            raise RuntimeError("DAYMOTE_WEB_ORIGIN must be an HTTPS origin or an HTTP loopback origin in local mode.")
+        db_path = os.environ.get("DAYMOTE_DB_PATH", "./data/daymote.sqlite3")
         if not db_path.strip() or db_path == ":memory:":
-            raise RuntimeError("DROPI_DB_PATH must identify a persistent SQLite file.")
+            raise RuntimeError("DAYMOTE_DB_PATH must identify a persistent SQLite file.")
         return cls(Path(db_path), origin, secure, owner, device)
 
 
@@ -77,7 +77,7 @@ def session_hash(settings: Settings, token: str) -> bytes:
 
 
 def csrf_token(session: str) -> str:
-    return hmac.digest(session.encode("ascii"), b"dropi-csrf-v1", "sha256").hex()
+    return hmac.digest(session.encode("ascii"), b"daymote-csrf-v1", "sha256").hex()
 
 
 def cookie_token(request: Request) -> str | None:

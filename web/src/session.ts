@@ -1,5 +1,5 @@
-const tabKey = 'dropi.session'
-const browserKey = 'dropi.activeSession'
+const tabKey = 'daymote.session'
+const browserKey = 'daymote.activeSession'
 export type Session = { csrf: string, owner: string, generation: string, expires: number }
 
 export function readSession(): Session | null {
@@ -13,7 +13,7 @@ export function readSession(): Session | null {
 export async function openSession(csrf: string, credential: string): Promise<Session> {
   // The server provisions one high-entropy owner credential. Only its domain-separated
   // fingerprint scopes local rows. A rotated credential opens a different local inbox.
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('DropI local queue v1\0' + location.origin + '\0' + credential))
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('Daymote local queue v1\0' + location.origin + '\0' + credential))
   const owner = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
   const session = { csrf, owner, generation: crypto.randomUUID(), expires: Date.now() + 12 * 3600000 }
   localStorage.setItem(browserKey, session.generation)

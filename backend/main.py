@@ -86,7 +86,7 @@ async def lifespan(application: FastAPI):
 
 
 app = FastAPI(
-    title="DropI", lifespan=lifespan, max_body_size=MAX_REQUEST_BYTES,
+    title="Daymote", lifespan=lifespan, max_body_size=MAX_REQUEST_BYTES,
     openapi_url=None, redirect_slashes=False,
 )
 api = APIRouter(prefix=API_PREFIX, redirect_slashes=False)

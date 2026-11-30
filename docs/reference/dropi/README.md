@@ -1,5 +1,7 @@
 # DropI
 
+Historical DropI reference from SF.4. See the [current Daymote runtime guide](../../runtime.md) for Daymote configuration and commands.
+
 DropI is an ADHD-friendly thought capture tool. Save a thought from the device already in your hand, then find it in one private Inbox. The capture flow asks only for the thought. Edit the display text later and the original stays intact until you delete the drop.
 
 **v0.1 technical release candidate.** Local builds and integration checks passed. Public HTTPS, physical-device acceptance, and distribution remain open. [Release status and acceptance checklist](https://github.com/LOPIXdev/dropI/blob/6b326a4ae2beeabe2a2076abf0aecc4869c60ddb/docs/release-v0.1.md)
@@ -36,7 +38,7 @@ npm.cmd --prefix web ci
 
 ## Run locally
 
-Start the backend in one PowerShell window from the repository root. These commands generate distinct credentials if the shell has none and use an ignored SQLite file. Save and restore the same local owner credential from your password manager across shell restarts to keep access to that browser’s pending drops. [Environment placeholders](../../../.env.example) · [Credential and configuration rules](docs/api.md#provision-the-service)
+Start the backend in one PowerShell window from the repository root. These commands generate distinct credentials if the shell has none and use an ignored SQLite file. Save and restore the same local owner credential from your password manager across shell restarts to keep access to that browser’s pending drops. [Environment placeholders](https://github.com/LOPIXdev/dropI/blob/6b326a4ae2beeabe2a2076abf0aecc4869c60ddb/.env.example) · [Credential and configuration rules](docs/api.md#provision-the-service)
 
 ```powershell
 $python = '.\.venv\Scripts\python.exe'

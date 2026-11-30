@@ -10,9 +10,10 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from backend.auth import Settings
 from backend.main import app
 
-ORIGIN = "http://127.0.0.1:5173"
+ORIGIN = "http://127.0.0.1:18471"
 CAPTURES = "/api/v1/captures"
 LOGIN = "/api/v1/auth/login"
 LOGOUT = "/api/v1/auth/logout"
@@ -36,11 +37,11 @@ class ApiTest(unittest.TestCase):
         self.owner = secrets.token_urlsafe(32)
         self.device = secrets.token_urlsafe(32)
         self.enterContext(patch.dict(os.environ, {
-            "DROPI_DB_PATH": str(self.db_path),
-            "DROPI_OWNER_SECRET": self.owner,
-            "DROPI_DEVICE_TOKEN": self.device,
-            "DROPI_WEB_ORIGIN": ORIGIN,
-            "DROPI_SECURE_COOKIE": "false",
+            "DAYMOTE_DB_PATH": str(self.db_path),
+            "DAYMOTE_OWNER_SECRET": self.owner,
+            "DAYMOTE_DEVICE_TOKEN": self.device,
+            "DAYMOTE_WEB_ORIGIN": ORIGIN,
+            "DAYMOTE_SECURE_COOKIE": "false",
         }))
         self.device_headers = {"Authorization": f"Bearer {self.device}"}
 
@@ -54,16 +55,33 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(response.json(), {"status": "ok"})
 
     def test_missing_credentials_prevent_startup(self) -> None:
-        for name in ("DROPI_OWNER_SECRET", "DROPI_DEVICE_TOKEN"):
+        for name in ("DAYMOTE_OWNER_SECRET", "DAYMOTE_DEVICE_TOKEN"):
             with self.subTest(name=name), patch.dict(os.environ, {name: ""}):
                 with self.assertRaisesRegex(RuntimeError, name), TestClient(app):
                     self.fail("Startup should fail")
                 self.assertFalse(self.db_path.exists())
 
     def test_local_cookie_mode_requires_loopback(self) -> None:
-        with patch.dict(os.environ, {"DROPI_WEB_ORIGIN": "http://dropi.example.test"}):
-            with self.assertRaisesRegex(RuntimeError, "DROPI_WEB_ORIGIN"), TestClient(app):
+        with patch.dict(os.environ, {"DAYMOTE_WEB_ORIGIN": "http://daymote.example.test"}):
+            with self.assertRaisesRegex(RuntimeError, "DAYMOTE_WEB_ORIGIN"), TestClient(app):
                 self.fail("Startup should fail")
+
+    def test_runtime_defaults_ignore_predecessor_environment(self) -> None:
+        legacy_path = self.db_path.with_name("predecessor.sqlite3")
+        with patch.dict(os.environ, {
+            "DROPI_DB_PATH": str(legacy_path),
+            "DROPI_WEB_ORIGIN": "https://predecessor.example.test",
+            "DROPI_OWNER_SECRET": self.owner,
+            "DROPI_DEVICE_TOKEN": self.device,
+        }, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "DAYMOTE_OWNER_SECRET"):
+                Settings.from_environment()
+            os.environ.update(DAYMOTE_OWNER_SECRET=self.owner, DAYMOTE_DEVICE_TOKEN=self.device,
+                              DAYMOTE_SECURE_COOKIE="false")
+            settings = Settings.from_environment()
+        self.assertEqual(settings.db_path, Path("data/daymote.sqlite3"))
+        self.assertEqual(settings.web_origin, ORIGIN)
+        self.assertFalse(legacy_path.exists())
 
     def test_capture_routes_and_logout_are_private(self) -> None:
         item = capture()
@@ -74,7 +92,7 @@ class ApiTest(unittest.TestCase):
                 client.patch(url, json={"text": "edit"}), client.delete(url),
                 client.post(LOGOUT, headers=self.device_headers),
                 client.get(CAPTURES, headers={"Authorization": f"Bearer {self.owner}"}),
-                client.get(CAPTURES, headers={"Cookie": f"dropi_session={secrets.token_urlsafe(32)}"}),
+                client.get(CAPTURES, headers={"Cookie": f"daymote_session={secrets.token_urlsafe(32)}"}),
             ):
                 self.assertEqual(response.status_code, 401)
                 self.assertEqual(response.json(), {"detail": "unauthorized"})
@@ -89,7 +107,7 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(client.post(LOGIN, json={"credential": self.device}, headers=headers).status_code, 401)
             response = client.post(
                 LOGIN, json={"credential": self.owner},
-                headers={**headers, "Content-Type": "application/vnd.dropi+json"},
+                headers={**headers, "Content-Type": "application/vnd.daymote+json"},
             )
             self.assertEqual(response.status_code, 415)
             response = client.post(LOGIN, json={"credential": {"submitted": self.owner}}, headers=headers)
@@ -109,6 +127,7 @@ class ApiTest(unittest.TestCase):
             login = self.login(client)
             self.assertEqual(login.status_code, 200)
             cookie = login.headers["set-cookie"]
+            self.assertTrue(cookie.startswith("daymote_session="))
             for attribute in ("httponly", "samesite=strict", "path=/api/v1", "max-age=43200"):
                 self.assertIn(attribute, cookie.lower())
             self.assertNotIn("; secure", cookie.lower())
@@ -117,6 +136,8 @@ class ApiTest(unittest.TestCase):
             replay_cookie = cookie.split(";", 1)[0]
             good = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
             self.assertEqual(client.get(CAPTURES).status_code, 200)
+            old_cookie = replay_cookie.replace("daymote_session=", "dropi_session=", 1)
+            self.assertEqual(client.get(CAPTURES, headers={"Cookie": old_cookie}).status_code, 401)
             self.assertEqual(client.get(CAPTURES, headers={"Authorization": "Bearer bad"}).status_code, 401)
             self.assertEqual(client.post(CAPTURES, json=item, headers={"Origin": ORIGIN}).status_code, 403)
             self.assertEqual(client.post(CAPTURES, json=item, headers={"X-CSRF-Token": csrf}).status_code, 403)
@@ -131,9 +152,9 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(client.get(CAPTURES, headers={"Cookie": replay_cookie}).status_code, 401)
 
     def test_https_default_and_session_expiry(self) -> None:
-        origin = "https://dropi.example.test"
-        with patch.dict(os.environ, {"DROPI_WEB_ORIGIN": origin}):
-            del os.environ["DROPI_SECURE_COOKIE"]
+        origin = "https://daymote.example.test"
+        with patch.dict(os.environ, {"DAYMOTE_WEB_ORIGIN": origin}):
+            del os.environ["DAYMOTE_SECURE_COOKIE"]
             with TestClient(app, base_url=origin) as client:
                 with patch("backend.auth.time", return_value=100_000):
                     response = client.post(LOGIN, json={"credential": self.owner}, headers={"Origin": origin})

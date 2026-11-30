@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.lopix.dropi.mobile"
+    namespace = "dev.lopix.daymote.mobile"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.lopix.dropi.mobile"
+        applicationId = "dev.lopix.daymote.mobile"
         minSdk = 31
         targetSdk = 35
         versionCode = 1

@@ -11,9 +11,10 @@ import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
-const origin = 'http://127.0.0.1:5179'
-const apiPort = process.env.DROPI_TEST_API_PORT ?? '8019'
-const directory = await mkdtemp(join(tmpdir(), 'dropi-browser-'))
+const previewPort = 18474
+const origin = `http://127.0.0.1:${previewPort}`
+const apiPort = process.env.DAYMOTE_TEST_API_PORT ?? '18473'
+const directory = await mkdtemp(join(tmpdir(), 'daymote-browser-'))
 const secret = () => randomBytes(32).toString('base64url')
 const credential = secret()
 const device = secret()
@@ -23,8 +24,8 @@ async function startBackend(owner) {
   const python = join(root, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
   const proc = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', apiPort, '--no-access-log'], {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
-    env: { ...process.env, DROPI_WEB_ORIGIN: origin, DROPI_SECURE_COOKIE: 'false', DROPI_OWNER_SECRET: owner,
-      DROPI_DEVICE_TOKEN: device, DROPI_DB_PATH: join(directory, 'test.sqlite3') },
+    env: { ...process.env, DAYMOTE_WEB_ORIGIN: origin, DAYMOTE_SECURE_COOKIE: 'false', DAYMOTE_OWNER_SECRET: owner,
+      DAYMOTE_DEVICE_TOKEN: device, DAYMOTE_DB_PATH: join(directory, 'test.sqlite3') },
   })
   const stopped = once(proc, 'exit')
   service = async () => { proc.kill(); await stopped }
@@ -40,10 +41,10 @@ try {
   await startBackend(credential)
   const target = `http://127.0.0.1:${apiPort}`
   server = await preview({ root: join(root, 'web'), logLevel: 'error', preview: {
-    host: '127.0.0.1', port: 5179, strictPort: true, proxy: { '^/api/v1(?:/|\\?|$)': target, '^/health(?:\\?|$)': target },
+    host: '127.0.0.1', port: previewPort, strictPort: true, proxy: { '^/api/v1(?:/|\\?|$)': target, '^/health(?:\\?|$)': target },
   } })
-  context = await chromium.launchPersistentContext('', process.env.DROPI_TEST_BROWSER
-    ? { executablePath: process.env.DROPI_TEST_BROWSER } : { channel: 'chrome' })
+  context = await chromium.launchPersistentContext('', process.env.DAYMOTE_TEST_BROWSER
+    ? { executablePath: process.env.DAYMOTE_TEST_BROWSER } : { channel: 'chrome' })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
   const errors = []
@@ -90,6 +91,8 @@ try {
   await button('Sign in').click()
   await page.getByRole('alert').filter({ hasText: 'not accepted' }).waitFor()
   await signIn()
+  assert.ok((await context.cookies(`${origin}/api/v1/captures`)).some(cookie => cookie.name === 'daymote_session'))
+  await page.waitForFunction(async () => (await indexedDB.databases()).some(db => db.name === 'daymote.pending'))
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const cdp = await context.newCDPSession(page)
   const { errors: manifestErrors } = await cdp.send('Page.getAppManifest')
@@ -153,7 +156,7 @@ try {
   await layout(390)
   const shellPaths = await page.evaluate(async () => {
     const keys = await caches.keys()
-    const cache = await caches.open(keys.find(key => key.startsWith('dropi-shell-')))
+    const cache = await caches.open(keys.find(key => key.startsWith('daymote-shell-')))
     return (await cache.keys()).map(r => new URL(r.url).pathname)
   })
   assert.ok(shellPaths.includes('/index.html') && shellPaths.some(path => path.endsWith('.js')))

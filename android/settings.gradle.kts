@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "DropI"
+rootProject.name = "Daymote"
 include(":mobile", ":wear", ":core", ":native")

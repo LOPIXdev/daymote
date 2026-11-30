@@ -1,7 +1,7 @@
 {
-  "id": "/",
-  "name": "DropI · Thought capture",
-  "short_name": "DropI",
+  "id": "/daymote",
+  "name": "Daymote · Thought capture",
+  "short_name": "Daymote",
   "description": "Quick private thought capture and inbox.",
   "lang": "en",
   "start_url": "/",

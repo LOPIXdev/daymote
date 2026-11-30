@@ -30,7 +30,7 @@ class Storage:
             if version == 1:
                 return
             if version != 0:
-                raise RuntimeError("Unsupported DropI database schema version.")
+                raise RuntimeError("Unsupported Daymote database schema version.")
             db.execute("""
                 CREATE TABLE captures (
                     id TEXT PRIMARY KEY NOT NULL,
