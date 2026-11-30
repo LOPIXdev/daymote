@@ -1,0 +1,43 @@
+package dev.lopix.dropi.nativecapture
+
+import dev.lopix.dropi.core.CaptureApiException
+import dev.lopix.dropi.core.CaptureCreate
+import java.io.IOException
+import java.net.ProtocolException
+
+/** Returns true when WorkManager should retry with backoff. */
+internal fun drainQueue(
+    queue: QueueStore,
+    scope: String,
+    stillActive: () -> Boolean,
+    create: (CaptureCreate) -> Unit,
+): Boolean {
+    val pending = queue.snapshot(scope).pending
+    if (pending.any { it.failure == QueueFailure.AUTH }) return false
+    val eligible = pending.filterNot(QueuedCapture::terminal)
+    for (item in eligible.take(20)) {
+        if (!stillActive()) return false
+        try {
+            create(item.payload)
+        } catch (error: IOException) {
+            val failure = classify(error)
+            queue.fail(scope, item.payload.id, failure)
+            if (failure == QueueFailure.AUTH) return false
+            if (!failure.terminal) return true
+            continue
+        }
+        queue.acknowledge(scope, item.payload.id)
+    }
+    return eligible.size > 20
+}
+
+private fun classify(error: IOException): QueueFailure = when (error) {
+    is CaptureApiException -> when (error.status) {
+        401, 403 -> QueueFailure.AUTH
+        409 -> if (error.detail == "capture_deleted") QueueFailure.DELETED else QueueFailure.CONFLICT
+        408, 425, 429, in 500..599 -> QueueFailure.SERVER
+        else -> QueueFailure.REJECTED
+    }
+    is ProtocolException -> QueueFailure.UNCONFIRMED
+    else -> QueueFailure.NETWORK
+}

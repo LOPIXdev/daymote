@@ -1,0 +1,47 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# Local SQLite databases and sidecars
+/data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Dependencies, caches, and build output
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+node_modules/
+.vite/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+.gradle/
+.kotlin/
+*.apk
+*.aab
+*.log
+
+# Local editor, SDK, and OS files
+.idea/
+.vscode/
+*.iml
+local.properties
+.DS_Store
+Thumbs.db

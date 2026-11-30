@@ -1,0 +1,48 @@
+export class ApiError extends Error {
+  status: number
+  detail: string
+
+  constructor(status: number, detail: string) {
+    super(detail)
+    this.status = status
+    this.detail = detail
+  }
+}
+
+export function requiresLogin(error: unknown) {
+  return error instanceof ApiError && (error.status === 401 || error.detail === 'invalid_csrf_token')
+}
+
+export function errorMessage(error: unknown) {
+  if (requiresLogin(error)) return 'Sign in again to continue.'
+  if (error instanceof ApiError && error.detail === 'origin_not_allowed') return 'This address is not configured for sign-in. Check the web origin.'
+  if (error instanceof ApiError && error.status === 404) return 'This drop is no longer in your inbox.'
+  return 'Could not reach or verify the service. Please try again.'
+}
+
+export async function request(path: string, method = 'GET', csrf?: string, body?: unknown) {
+  const headers = new Headers()
+  if (body !== undefined) headers.set('Content-Type', 'application/json')
+  if (csrf) headers.set('X-CSRF-Token', csrf)
+  const response = await fetch('/api/v1' + path, {
+    method, headers, body: JSON.stringify(body), credentials: 'same-origin', cache: 'no-store',
+    redirect: 'error', signal: AbortSignal.timeout(15000),
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new ApiError(response.status, data?.detail ?? 'request_failed')
+  }
+  return response
+}
+
+export async function login(credential: string): Promise<string> {
+  const response = await request('/auth/login', 'POST', undefined, { credential })
+  const data = await response.json()
+  if (typeof data.csrf_token !== 'string' || !data.csrf_token) throw new Error('Invalid login response')
+  return data.csrf_token
+}
+
+export async function logout(csrf: string) {
+  const response = await request('/auth/logout', 'POST', csrf)
+  if (response.status !== 204) throw new Error('Invalid logout response')
+}
