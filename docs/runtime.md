@@ -71,7 +71,7 @@ npm.cmd --prefix web run build
 npm.cmd --prefix web run test:browser
 ```
 
-The browser suite seeds a synthetic pre-SP2.4 IndexedDB queue before the first sign-in to exercise the queue upgrade, and uses bearer device requests through the preview proxy as independent clients. The Kotlin live loopback check starts its own disposable API on `127.0.0.1:18475` (override with `DAYMOTE_LIVE_PORT`) and runs one Gradle test against it. Configure `JAVA_HOME` and `ANDROID_HOME` first and pass the Gradle command after the script.
+The browser suite seeds a synthetic pre-SP2.4 IndexedDB queue and runs the media transport against the preview proxy and an isolated API and media directory. Its test harness injects storage errors and takes control of selected HTTP replies to exercise fault handling. The Kotlin live loopback check starts its own disposable API on `127.0.0.1:18475` (override with `DAYMOTE_LIVE_PORT`) and runs the text and media HTTP contract tests. Configure `JAVA_HOME` and `ANDROID_HOME` first and pass the Gradle command after the script.
 
 ```powershell
 .\.venv\Scripts\python.exe tools\kotlin_live_loopback.py .\android\gradlew.bat -p android :core:test --tests dev.lopix.daymote.core.LiveLoopbackTest --rerun
@@ -92,8 +92,8 @@ From the repository root, the generated APKs are `android/mobile/build/outputs/a
 | Surface | Daymote identifiers |
 | --- | --- |
 | Backend | `DAYMOTE_*`, `data/daymote.sqlite3`, `data/daymote-media` with its `.daymote-media` owner marker, `daymote_session`, `daymote-csrf-v1` |
-| Web | `daymote-web`, PWA ID `/daymote`, `daymote-shell-*`, `daymote.pending` (IndexedDB version 2 with `memories` and `quarantine` stores), `daymote.session`, `daymote.activeSession`, versioned origin and owner queue key |
+| Web | `daymote-web`, PWA ID `/daymote`, `daymote-shell-*`, `daymote.pending` (IndexedDB v3 with `memories`, `quarantine`, `mediaJobs`, `mediaBlobs` and `mediaAcknowledgements`), `daymote.session`, `daymote.activeSession`, versioned origin and owner queue key |
 | Android | `dev.lopix.daymote.mobile`, `dev.lopix.daymote.wear`, `dev.lopix.daymote.core`, `dev.lopix.daymote.nativecapture` |
-| Native state | `daymote-outbox`, `daymote_outbox.db` (SQLite version 2 with `pending`, `acknowledgement` and `quarantine` tables), `daymote_connection`, per-app `daymote.*.connection` Keystore aliases, `daymote_capture` preferences, `daymote_thought` Wear input key, `DaymoteSync` debug tag |
+| Native state | `daymote-outbox` and `daymote-media-outbox` WorkManager queues, `daymote_outbox.db` (SQLite v3 adds `media_jobs` and `media_acknowledgement`), `noBackupFilesDir/daymote_outbox.db.media` for queued originals, `daymote_connection`, per-app `daymote.*.connection` Keystore aliases, `daymote_capture` preferences, `daymote_thought` Wear input key, `DaymoteSync` debug tag |
 
 The repository search found no competing application ID declarations. Phone and Wear keep separate app data and use fresh enrollment. Pending data uses the Daymote destination and stable owner ID. The temporary PWA icons and inline mark are Daymote placeholders.

@@ -21,13 +21,15 @@ export function errorMessage(error: unknown) {
   return 'Could not reach or verify the service. Please try again.'
 }
 
-export async function request(path: string, method = 'GET', csrf?: string, body?: unknown) {
+export async function request(path: string, method = 'GET', csrf?: string, body?: unknown, cancellation?: AbortSignal,
+  timeoutMs = 15000) {
   const headers = new Headers()
   if (body !== undefined) headers.set('Content-Type', 'application/json')
   if (csrf) headers.set('X-CSRF-Token', csrf)
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch('/api/v1' + path, {
     method, headers, body: JSON.stringify(body), credentials: 'same-origin', cache: 'no-store',
-    redirect: 'error', signal: AbortSignal.timeout(15000),
+    redirect: 'error', signal: cancellation ? AbortSignal.any([timeout, cancellation]) : timeout,
   })
   if (!response.ok) {
     const data = await response.json().catch(() => null)

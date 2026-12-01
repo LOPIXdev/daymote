@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { displayText, localTime, methods, originalOf, sources, validText, type MemoryCreate, type MemoryRecord } from './memories'
-import { itemId, type TimelineItem } from './day'
+import { archiveStatus, itemId, type TimelineItem } from './day'
 import { Icon } from './Icon'
 import type { Quarantined, Queued } from './queue'
 
@@ -61,7 +61,7 @@ function Entry({ item, zone, edit, remove, onError, connected, edits }: Omit<Act
   }
   return <article className="entry" data-id={item.id}>
     <div className="metadata"><time dateTime={item.captured_at}>{localTime(item.captured_at, zone)}</time><Provenance memory={item}/>
-      <span className="status"><Icon name="check"/>Synced</span></div>
+      <span className="status"><Icon name={item.assets.length ? 'inbox' : 'check'}/>{archiveStatus(item)}</span></div>
     {mode === 'edit' ? <label>Edit text<textarea ref={editor} value={draft} onChange={e => { setDraft(e.target.value); edits.set(item.id, e.target.value) }} readOnly={!connected || busy}/></label> : <p className="drop-text">{text}</p>}
     <Original memory={item}/>
     {mode === 'read' ? <div className="entry-actions">

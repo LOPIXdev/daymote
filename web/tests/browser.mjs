@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
+import { mediaHarness, verifyMedia } from './media-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -38,7 +39,7 @@ async function startBackend(owner, db = primaryDb) {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     // The retired bridge flag is set on purpose: it must have no effect.
     env: { ...process.env, DAYMOTE_WEB_ORIGIN: origin, DAYMOTE_SECURE_COOKIE: 'false', DAYMOTE_OWNER_SECRET: owner,
-      DAYMOTE_DB_PATH: db, DAYMOTE_ENABLE_CAPTURE_BRIDGE: 'true' },
+      DAYMOTE_DB_PATH: db, DAYMOTE_MEDIA_ROOT: db.replace(/\.sqlite3$/, '-media'), DAYMOTE_ENABLE_CAPTURE_BRIDGE: 'true' },
   })
   const stopped = once(proc, 'exit')
   service = async () => { proc.kill(); await stopped }
@@ -56,7 +57,7 @@ const send = (headers, method, path = '', body) => fetch(endpoint + path, { meth
 try {
   await startBackend(credential)
   const target = `http://127.0.0.1:${apiPort}`
-  server = await preview({ root: join(root, 'web'), logLevel: 'error', preview: {
+  server = await preview({ root: join(root, 'web'), logLevel: 'error', plugins: [await mediaHarness(root)], preview: {
     host: '127.0.0.1', port: previewPort, strictPort: true, proxy: { '^/api/v1(?:/|\\?|$)': target, '^/health(?:\\?|$)': target },
   } })
   context = await chromium.launchPersistentContext('', process.env.DAYMOTE_TEST_BROWSER
@@ -181,8 +182,8 @@ try {
       tx.onabort = () => reject(tx.error)
     }
   }))
-  assert.equal(stored.version, 2)
-  assert.deepEqual(stored.stores.sort(), ['memories', 'quarantine'])
+  assert.equal(stored.version, 3)
+  assert.deepEqual(stored.stores.sort(), ['mediaAcknowledgements', 'mediaBlobs', 'mediaJobs', 'memories', 'quarantine'])
   assert.deepEqual(stored.pending.map(item => [item.owner.endsWith('f'.repeat(32)), item.memory.id]).sort(),
     [[false, conflicted.legacy.id], [true, foreign.legacy.id]].sort())
   assert.deepEqual(stored.isolated, [{ owner: ownerKey, drop: malformed.legacy }])
@@ -496,6 +497,7 @@ try {
   await signOut()
   assert.deepEqual(errors, [])
   console.log('PASS terminal conflict, explicit discard, clean logout, no uncaught page errors.')
+  await verifyMedia(context, origin, rotated)
 } finally {
   await context?.close()
   await server?.close()

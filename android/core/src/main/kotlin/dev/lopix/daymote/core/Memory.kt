@@ -61,7 +61,7 @@ data class InitialReview(val text: String? = null, val note: String? = null) {
     }
 }
 
-/** Canonical `POST /api/v1/memories` body for text and dictation captures. */
+/** Canonical `POST /api/v1/memories` body. Attachments carry manifest metadata only. */
 @Serializable
 data class MemoryCreate(
     val id: UUID,
@@ -73,6 +73,8 @@ data class MemoryCreate(
     @SerialName("transcript_segments") val transcriptSegments: List<String> = emptyList(),
     @SerialName("original_note") val originalNote: String? = null,
     @SerialName("initial_review") val initialReview: InitialReview? = null,
+    @SerialName("original_audio_asset_id") val originalAudioAssetId: UUID? = null,
+    val assets: List<MediaAsset> = emptyList(),
 ) {
     val transcript: String?
         get() = if (transcriptSegments.isNotEmpty()) transcriptSegments.joinToString("\n") else originalTranscript

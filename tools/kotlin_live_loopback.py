@@ -10,6 +10,7 @@ driver checks, as the owner, that the Kotlin capture-only and phone writes appea
 Everything is deleted on exit. It never reads a configured or predecessor database.
 """
 
+import hashlib
 import json
 import os
 import secrets
@@ -71,6 +72,7 @@ def main(gradle_command: list[str]) -> int:
         owner_secret = secrets.token_urlsafe(32)
         environment = {
             **os.environ, "DAYMOTE_DB_PATH": str(database), "DAYMOTE_OWNER_SECRET": owner_secret,
+            "DAYMOTE_MEDIA_ROOT": str(database.with_name("live-media")),
             "DAYMOTE_SECURE_COOKIE": "false", "DAYMOTE_WEB_ORIGIN": ORIGIN, "DAYMOTE_JOURNAL_ZONE": "Europe/Istanbul",
         }
         server = subprocess.Popen(
@@ -90,6 +92,8 @@ def main(gradle_command: list[str]) -> int:
             assert status == 201, status
             exchange = Path(directory) / "exchange"
             exchange.mkdir()
+            original = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 800
+            (exchange / "photo.png").write_bytes(original)
             (exchange / "input.json").write_text(json.dumps({
                 "api": base + "/api/v1", "phone_token": phone_token, "capture_token": capture_token, "day": DAY,
                 "web_memory": web_memory, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
@@ -118,8 +122,20 @@ def main(gradle_command: list[str]) -> int:
             assert [row["id"] for row in page["items"]] == sorted(rows, key=lambda key: (rows[key]["captured_at"], key))
             denied = call(base, "GET", f"/api/v1/memories?day={DAY}", {"Authorization": f"Bearer {capture_token}"})[0]
             assert denied == 403, denied
+            media_file = exchange / "media-output.json"
+            if not media_file.is_file():
+                print("FAIL Kotlin live media test did not run.")
+                return 1
+            media = json.loads(media_file.read_text(encoding="utf-8"))
+            assert media["memory_id"] in rows
+            path = f"/api/v1/memories/{media['memory_id']}/assets/{media['asset_id']}/content"
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
+                retrieved = response.read()
+            assert retrieved == original
+            assert hashlib.sha256(retrieved).hexdigest() == media["sha256"]
             print("PASS live loopback: Kotlin phone read the web entry, capture-only write reached the owner's day "
-                  "without read access, phone revision and stale-version conflict over real HTTP and SQLite.")
+                  "without read access, and media streamed and finalized with byte-identical owner retrieval over "
+                  "real HTTP, SQLite and private filesystem storage.")
             return 0
         finally:
             server.terminate()

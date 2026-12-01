@@ -25,6 +25,9 @@ class DeviceConnection(url: String, internal val token: String, allowDebugHttp: 
     val scope: String = MessageDigest.getInstance("SHA-256")
         .digest("daymote-outbox-v2\u0000${this.url}\u0000${config.ownerId}".encodeToByteArray())
         .joinToString("") { "%02x".format(it) }
+    internal val mediaAuthKey: String by lazy {
+        MessageDigest.getInstance("SHA-256").digest(token.encodeToByteArray()).joinToString("") { "%02x".format(it) }
+    }
 
     fun client() = CaptureApi(config)
 

@@ -80,6 +80,22 @@ class MediaApiTest(MediaApiBase):
         response = client.post("/api/v1/auth/login", headers={"Origin": ORIGIN}, json={"credential": self.owner_secret})
         return {"Origin": ORIGIN, "X-CSRF-Token": response.json()["csrf_token"]}
 
+    def test_finalize_refuses_to_acknowledge_missing_or_corrupt_ready_originals(self) -> None:
+        image = asset(PHOTO)
+        memory = declaration(image)
+        finalize_path = f"{API}/{memory['id']}/finalize"
+        with TestClient(app) as client:
+            _, phone = self.device()
+            self.expect(client.post(API, json=memory, headers=phone), 201)
+            self.expect(self.put(client, memory, image, PHOTO, phone), 201)
+            saved = self.objects()[0]
+            saved.write_bytes(PHOTO[:-1] + bytes([PHOTO[-1] ^ 1]))
+            self.expect(client.post(finalize_path, headers=phone), 500, "original_unavailable")
+            saved.unlink()
+            self.expect(client.post(finalize_path, headers=phone), 500, "original_unavailable")
+            saved.write_bytes(PHOTO)
+            self.expect(client.post(finalize_path, headers=phone), 200)
+
     def test_photo_audio_video_round_trip_with_verified_receipts_and_lost_reply_replay(self) -> None:
         photo, audio, video = asset(PHOTO), asset(AUDIO, "audio", "audio/mpeg", "voice.mp3"), asset(VIDEO, "video", "video/mp4", "clip.mp4")
         memory = declaration(photo, audio, video)
@@ -234,6 +250,12 @@ class MediaApiTest(MediaApiBase):
             self.expect(self.put(client, phone_memory, phone_item, JPEG, capture), 404, "asset_not_found")
             self.expect(self.put(client, owner_memory, owner_item, CLIP, capture), 404, "asset_not_found")
             self.expect(self.put(client, capture_memory, own, PHOTO, phone), 403, "upload_not_authorized")
+            self.expect(client.get(f"{API}/{capture_memory['id']}/status", headers=phone), 403, "upload_not_authorized")
+            self.expect(client.post(f"{API}/{capture_memory['id']}/finalize", headers=phone), 403, "upload_not_authorized")
+            self.expect(client.post(API, headers=other_capture, json=capture_memory), 403, "upload_not_authorized")
+            self.expect(client.post(API, headers=phone, json=capture_memory), 403, "upload_not_authorized")
+            self.expect(client.post(API, headers=owner, json=capture_memory), 200)
+            self.expect(client.post(API, headers=other_capture, json=owner_memory), 403, "upload_not_authorized")
 
             self.expect(self.put(client, capture_memory, own, PHOTO, capture), 201)
             self.expect(client.get(f"{API}/{capture_memory['id']}/status", headers=capture), 200)
@@ -242,7 +264,8 @@ class MediaApiTest(MediaApiBase):
             # Revocation stops the device; a re-enrolled device must replay the exact declaration to continue.
             self.assertTrue(app.state.storage.revoke_device(capture_id, int(time.time())))
             self.expect(self.put(client, capture_memory, second, AUDIO, capture), 401, "unauthorized")
-            _, replacement = self.device("capture")
+            replacement_id, replacement = self.device("capture")
+            self.expect(client.post(API, headers=phone, json=capture_memory), 403, "upload_not_authorized")
             self.expect(self.put(client, capture_memory, second, AUDIO, replacement), 404, "asset_not_found")
             altered = {**capture_memory, "assets": [own, {**second, "sha256": "0" * 64}]}
             self.expect(client.post(API, headers=replacement, json=altered), 409, "memory_id_conflict")
@@ -257,6 +280,11 @@ class MediaApiTest(MediaApiBase):
                     self.expect(client.get(content(capture_memory, own), headers={**headers, **extra}), 403, "insufficient_scope")
                 self.expect(client.head(content(capture_memory, own), headers=headers), 403)
             self.expect(client.get(f"{API}/{capture_memory['id']}", headers=replacement), 403, "insufficient_scope")
+            self.assertTrue(app.state.storage.revoke_device(replacement_id, int(time.time())))
+            _, renewed = self.device("capture")
+            self.expect(client.post(f"{API}/{capture_memory['id']}/finalize", headers=renewed), 404, "memory_not_found")
+            self.assertEqual(self.expect(client.post(API, headers=renewed, json=capture_memory), 200).json(), done)
+            self.assertEqual(self.expect(client.post(f"{API}/{capture_memory['id']}/finalize", headers=renewed), 200).json(), done)
 
             self.assertTrue(self.expect(client.get(content(capture_memory, own), headers=phone), 200).content == PHOTO)
             self.expect(client.get(content(capture_memory, own)), 403, "invalid_csrf_token")

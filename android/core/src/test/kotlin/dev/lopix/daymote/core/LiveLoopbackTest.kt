@@ -1,6 +1,7 @@
 package dev.lopix.daymote.core
 
 import java.io.File
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
@@ -22,6 +23,40 @@ import org.junit.Test
  * exchange file and verifies the owner's view of this test's writes afterwards.
  */
 class LiveLoopbackTest {
+    @Test
+    fun `kotlin streams an original and validates a live finalization receipt`() {
+        val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
+        assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
+        val input = Json.parseToJsonElement(File(exchange!!, "input.json").readText()).jsonObject
+        fun text(key: String) = input.getValue(key).jsonPrimitive.content
+        val phone = CaptureApi(CaptureApiConfig(text("api"), text("phone_token"), allowDebugHttp = true))
+        val capture = CaptureApi(CaptureApiConfig(text("api"), text("capture_token"), allowDebugHttp = true))
+        val original = File(exchange, "photo.png")
+        val digest = MessageDigest.getInstance("SHA-256").digest(original.readBytes()).joinToString("") { "%02x".format(it) }
+        val asset = MediaAsset(UUID.randomUUID(), MediaKind.IMAGE, "fixture.png", "image/png", original.length(), digest)
+        val memory = MemoryCreate(UUID.randomUUID(), CaptureMethod.MEDIA_IMPORT, CaptureSource.ANDROID,
+            Instant.parse(text("phone_at")), assets = listOf(asset))
+        val cancellation = MediaCancellation()
+        phone.verifyEnrollment(cancellation)
+        assertTrue(phone.declareMedia(memory, cancellation).uploaded.isEmpty())
+        val denied = assertThrows(CaptureApiException::class.java) { capture.declareMedia(memory, MediaCancellation()) }
+        assertEquals(403 to "upload_not_authorized", denied.status to denied.detail)
+        val incomplete = assertThrows(CaptureApiException::class.java) { phone.finalizeMedia(memory, cancellation) }
+        assertEquals(409 to "media_incomplete", incomplete.status to incomplete.detail)
+        val progress = mutableListOf<Long>()
+        phone.uploadMedia(memory.id, asset, original, cancellation, progress::add)
+        assertEquals(original.length(), progress.last())
+        assertTrue(progress.size > 1 && progress.zipWithNext().all { (a, b) -> a < b })
+        phone.uploadMedia(memory.id, asset, original, cancellation)
+        assertTrue(phone.declareMedia(memory, cancellation).readyReaderRecord)
+        phone.finalizeMedia(memory, cancellation)
+        phone.finalizeMedia(memory, MediaCancellation())
+        File(exchange, "media-output.json").writeText(JsonObject(mapOf(
+            "memory_id" to JsonPrimitive(memory.id.toString()), "asset_id" to JsonPrimitive(asset.id.toString()),
+            "sha256" to JsonPrimitive(digest),
+        )).toString())
+    }
+
     @Test
     fun `kotlin phone and capture clients share one live store with the web owner`() {
         val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")

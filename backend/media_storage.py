@@ -184,25 +184,36 @@ class MediaStore:
         return OriginalFile(handle, row["size_bytes"], row["mime_type"], row["sha256"], self.policy.chunk_bytes,
                             row["display_filename"])
 
-    def may_upload(self, owner_id: str, memory_id: UUID, uploader: str | None) -> bool:
-        """The owner session may upload any pending memory; a device only the memory bound to it."""
-        with self.storage.connection() as db:
-            return uploader_allowed(db, (owner_id, str(memory_id)), uploader)
-
-    def receipt(self, owner_id: str, memory_id: UUID) -> dict | None:
+    def receipt(
+        self, owner_id: str, memory_id: UUID, *, uploader: str | None = None, read_ready: bool = False,
+        verify_ready: bool = False,
+    ) -> dict | None:
         """A content-free media status receipt: identity, times, memory state and each asset's lifecycle state."""
         parent = (owner_id, str(memory_id))
         with self.storage.connection() as db:
+            db.execute("BEGIN")
             memory = db.execute(
                 "SELECT id, captured_at, received_at, state FROM memories WHERE owner_id = ? AND id = ?", parent,
             ).fetchone()
             if memory is None:
                 return None
+            if not (read_ready and memory["state"] == "ready") and not uploader_allowed(db, parent, uploader):
+                raise MediaError("upload_not_authorized")
             assets = db.execute("""
-                SELECT a.id, a.state, a.size_bytes, a.sha256, u.state AS upload_state, u.failure
+                SELECT a.id, a.state, a.size_bytes, a.sha256, a.storage_key, a.mime_type,
+                       u.state AS upload_state, u.failure
                 FROM memory_assets a LEFT JOIN asset_uploads u ON u.owner_id = a.owner_id AND u.asset_id = a.id
                 WHERE a.owner_id = ? AND a.memory_id = ? ORDER BY a.id
                 """, parent).fetchall()
+        if verify_ready and memory["state"] == "ready":
+            for row in assets:
+                try:
+                    verified = verify_file(self.root.object_path(row["storage_key"]), row["size_bytes"],
+                                           row["sha256"], row["mime_type"], self.policy.chunk_bytes)
+                except OSError:
+                    verified = False
+                if not verified:
+                    raise MediaError("original_unavailable")
         return {
             **dict(memory),
             "assets": [{

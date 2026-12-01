@@ -183,6 +183,8 @@ def create_memory(
     )
     can_read = Permission.READ in principal.permissions
     if record is None:
+        if result == "upload_not_authorized":
+            raise HTTPException(403, result)
         raise HTTPException(409, result if can_read else "memory_id_conflict")
     if result == "existing":
         response.status_code = 200

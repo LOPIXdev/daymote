@@ -6,6 +6,9 @@ export type Quarantined = { key: IDBValidKey, row: { owner?: unknown, drop?: unk
 
 const PENDING = 'memories'
 const QUARANTINE = 'quarantine'
+export const MEDIA_JOBS = 'mediaJobs'
+export const MEDIA_BLOBS = 'mediaBlobs'
+export const MEDIA_ACK = 'mediaAcknowledgements'
 
 /**
  * Version 2 stores canonical Memory API payloads. The upgrade converts version 1 capture rows inside the
@@ -14,6 +17,10 @@ const QUARANTINE = 'quarantine'
  */
 function upgrade(open: IDBOpenDBRequest, oldVersion: number) {
   const db = open.result
+  db.createObjectStore(MEDIA_JOBS, { keyPath: ['owner', 'memory.id'] }).createIndex('owner', 'owner')
+  db.createObjectStore(MEDIA_BLOBS)
+  db.createObjectStore(MEDIA_ACK)
+  if (oldVersion >= 2) return
   const pending = db.createObjectStore(PENDING, { keyPath: ['owner', 'memory.id'] })
   pending.createIndex('owner', 'owner')
   const quarantine = db.createObjectStore(QUARANTINE, { autoIncrement: true })
@@ -29,11 +36,20 @@ function upgrade(open: IDBOpenDBRequest, oldVersion: number) {
   }
 }
 
-async function database(): Promise<IDBDatabase> {
+export async function database(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const open = indexedDB.open('daymote.pending', 2)
+    const open = indexedDB.open('daymote.pending', 3)
+    let blocked = false
     open.onupgradeneeded = event => upgrade(open, event.oldVersion)
-    open.onsuccess = () => resolve(open.result)
+    open.onblocked = () => {
+      blocked = true
+      reject(new DOMException('Another tab is holding an older local queue open.', 'InvalidStateError'))
+    }
+    open.onsuccess = () => {
+      open.result.onversionchange = () => open.result.close()
+      if (blocked) open.result.close()
+      else resolve(open.result)
+    }
     open.onerror = () => reject(open.error)
   })
 }

@@ -112,6 +112,8 @@ Everything else is rejected, including SVG, HTML, PDF, archives, executables, HE
 
 Originals are stored byte for byte. Nothing converts, transcodes, strips EXIF or removes location metadata. The server does not parse or log embedded metadata. `media_timestamp` stays a client claim.
 
+SP3.3 finalization reopens and verifies the size, SHA-256 and signature of each ready original in bounded chunks before acknowledging client cleanup. A ready file that is missing or corrupt fails finalization with `original_unavailable`. This preserves staged client originals while recovery is pending. Repair policy and coordinated backups are SP3.4 work. [Client transfer contract](client-contract.md#durable-media-transfer)
+
 ## Errors
 
 `MediaError.code` is a stable, content-free identifier. The HTTP routes map it as follows; the [API contract](api.md#media-transfer-sp32) lists every status:
@@ -131,4 +133,4 @@ Originals are stored byte for byte. Nothing converts, transcodes, strips EXIF or
 | `quota_exceeded` | Total or staging quota would be exceeded | 507 |
 | `insufficient_storage` | Free space below the reserve | 507 |
 | `write_failed` | Local write, flush, rename or source stream failure | 503 |
-| `original_unavailable` | A ready original is missing, resized or linked | 500, and report it |
+| `original_unavailable` | A ready original is missing, damaged or linked | 500, and report it |

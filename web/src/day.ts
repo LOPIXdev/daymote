@@ -7,6 +7,7 @@ const memoryOf = (item: TimelineItem): MemoryCreate | MemoryRecord => item.kind 
 export const itemId = (item: TimelineItem) => memoryOf(item).id
 export const itemTime = (item: TimelineItem) => memoryOf(item).captured_at
 export const itemText = (item: TimelineItem) => displayText(memoryOf(item))
+export const archiveStatus = (record: MemoryRecord) => record.assets.length ? 'In journal' : 'Synced'
 
 /** Server records for the day, with unacknowledged local rows from the same journal day taking their place. */
 export function dayItems(records: MemoryRecord[], pending: Queued[], day: string, zone: string): TimelineItem[] {

@@ -105,12 +105,18 @@ def request_chunks(request: Request, deadline: float) -> Iterator[bytes]:
             yield chunk
 
 
-def receipt_for(request: Request, principal: Principal, memory_id: UUID) -> dict:
-    """Owner and phone see any memory; a capture-only device only the pending capture bound to it."""
+def receipt_for(request: Request, principal: Principal, memory_id: UUID, *, verify_ready: bool = False) -> dict:
+    """The owner and bound uploader can see pending manifests. Phones can also read ready receipts."""
     media = request.app.state.media
-    if Permission.READ not in principal.permissions and not media.may_upload(principal.owner_id, memory_id, principal.device_id):
-        raise HTTPException(404, "memory_not_found")
-    receipt = media.receipt(principal.owner_id, memory_id)
+    try:
+        receipt = media.receipt(
+            principal.owner_id, memory_id, uploader=principal.device_id,
+            read_ready=Permission.READ in principal.permissions, verify_ready=verify_ready,
+        )
+    except MediaError as error:
+        if error.code == "upload_not_authorized" and Permission.READ not in principal.permissions:
+            raise HTTPException(404, "memory_not_found") from None
+        raise media_error(error, principal) from None
     if receipt is None:
         raise HTTPException(404, "memory_not_found")
     return receipt
@@ -153,7 +159,7 @@ def media_status(request: Request, principal: Uploader, memory_id: UUID) -> Medi
 @router.post("/{memory_id}/finalize", dependencies=[Depends(require_empty_body)])
 def finalize(request: Request, principal: Uploader, memory_id: UUID) -> MediaReceipt:
     """Confirm that every declared original is verified and durable. Idempotent."""
-    receipt = receipt_for(request, principal, memory_id)
+    receipt = receipt_for(request, principal, memory_id, verify_ready=True)
     if receipt["state"] != "ready" or any(asset["state"] != "ready" for asset in receipt["assets"]):
         raise HTTPException(409, "media_incomplete")
     return MediaReceipt.model_validate(receipt)

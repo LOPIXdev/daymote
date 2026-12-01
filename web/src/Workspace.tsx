@@ -5,10 +5,11 @@ import { DEFAULT_JOURNAL_ZONE, chronological, dayLabel, journalDay, localTime, s
 import { deleteMemory, listDay, reviseMemory } from './records'
 import { Composer } from './Composer'
 import { CopyText, LocalEntry, QuarantineEntry, Timeline } from './Timeline'
-import { dayItems, itemId, itemText, itemTime, type TimelineItem } from './day'
+import { archiveStatus, dayItems, itemId, itemText, itemTime, type TimelineItem } from './day'
 import { Icon } from './Icon'
 import { readSession, type Session } from './session'
 import { useQueue } from './useQueue'
+import { MediaTransfer } from './mediaTransfer'
 
 type Props = { view: View, session: Session, scratch: Scratch, online: boolean, expire: () => void, goTimeline: () => void }
 export function Workspace({ view, session, scratch, online, expire, goTimeline }: Props) {
@@ -68,6 +69,15 @@ export function Workspace({ view, session, scratch, online, expire, goTimeline }
     void refresh()
   }, [refresh, zone, day])
   const { pending, quarantined, ready, syncing, retry, accept, discard, forget } = useQueue(session, upsert, fail)
+  const mediaCallbacks = useRef({ fail, refresh })
+  mediaCallbacks.current = { fail, refresh }
+  const mediaTransfer = useRef<MediaTransfer | null>(null)
+  useEffect(() => {
+    const transport = new MediaTransfer(session, error => mediaCallbacks.current.fail(error), () => { void mediaCallbacks.current.refresh() })
+    mediaTransfer.current = transport
+    const stop = transport.start()
+    return () => { mediaTransfer.current = null; stop() }
+  }, [session])
   const items = dayItems(records, pending, day, zone)
   const elsewhere = chronological(pending.filter(row => journalDay(row.memory.captured_at, zone) !== day),
     row => row.memory.captured_at, row => row.memory.id)
@@ -76,6 +86,7 @@ export function Workspace({ view, session, scratch, online, expire, goTimeline }
   function retryAll() {
     setActionError('')
     void retry()
+    void mediaTransfer.current?.retry().catch(fail)
     void refresh()
   }
   return <>
@@ -89,7 +100,7 @@ export function Workspace({ view, session, scratch, online, expire, goTimeline }
     </div>}
     {view === 'Capture' && <div className="section-head"><h2>Latest entry</h2><button onClick={goTimeline}>Open timeline <Icon name="arrow"/></button></div>}
     {view === 'Capture' && latest && <article className="panel latest"><time dateTime={itemTime(latest)}>{localTime(itemTime(latest), zone)} · {zone}</time>
-      <span className="latest-state">{latest.kind === 'local' ? latest.row.blocked ? 'Needs attention' : 'Pending' : 'Synced'}</span><p className="drop-text">{itemText(latest)}</p></article>}
+      <span className="latest-state">{latest.kind === 'local' ? latest.row.blocked ? 'Needs attention' : 'Pending' : archiveStatus(latest.record)}</span><p className="drop-text">{itemText(latest)}</p></article>}
     <div hidden={view !== 'Timeline'}>
       <div className="section-head day-nav">
         <button onClick={() => setDay(shiftDay(day, -1))}>Previous day</button>

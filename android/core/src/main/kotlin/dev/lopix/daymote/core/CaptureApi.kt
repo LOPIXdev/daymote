@@ -2,6 +2,7 @@
 
 package dev.lopix.daymote.core
 
+import java.io.File
 import java.io.IOException
 import java.net.ProtocolException
 import java.time.DateTimeException
@@ -12,6 +13,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.UseSerializers
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -19,6 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 
 enum class DeviceRole(val wireName: String) {
     CAPTURE("capture"),
@@ -79,16 +82,20 @@ class CaptureApi(private val config: CaptureApiConfig) {
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
     private val memories = config.base.newBuilder().encodedPath("/api/v1/memories").build()
+    private val mediaHttp by lazy {
+        http.newBuilder().writeTimeout(45, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
+    }
 
-    fun verifyEnrollment() {
+    fun verifyEnrollment(cancellation: MediaCancellation? = null) {
         val url = config.base.newBuilder().encodedPath("/api/v1/auth/device").build()
-        val enrollment = decode<Enrollment>(request(url, "GET", setOf(200)))
+        val enrollment = decode<Enrollment>(request(url, "GET", setOf(200), cancellation = cancellation))
         if (enrollment.ownerId != config.ownerId || enrollment.role != config.role.wireName) {
             throw CaptureApiException(403, "insufficient_scope")
         }
     }
 
     fun create(memory: MemoryCreate): CaptureReceipt {
+        require(memory.assets.isEmpty()) { "Use the attachment transfer API." }
         val content = request(memories, "POST", setOf(200, 201), encode(memory))
         val receipt = if (config.role == DeviceRole.CAPTURE) {
             decode<CaptureReceipt>(content)
@@ -101,6 +108,73 @@ class CaptureApi(private val config: CaptureApiConfig) {
             throw ProtocolException("Memory response did not acknowledge the original payload.")
         }
         return receipt
+    }
+
+    fun declareMedia(memory: MemoryCreate, cancellation: MediaCancellation): MediaDeclaration {
+        require(memory.assets.isNotEmpty() && memory.initialReview == null)
+        val content = request(memories, "POST", setOf(200, 201), encode(memory), cancellation)
+        // Ready phone replays contain the full record without digests. Only finalize can confirm those bytes.
+        if (config.role == DeviceRole.PHONE && "capture_method" in decode<JsonObject>(content)) {
+            val record = decode<MemoryRecord>(content)
+            val assets = decode<ReaderMediaDeclaration>(content).assets
+            if (!record.acknowledges(memory) || assets.size != memory.assets.size || !memory.assets.all { asset ->
+                assets.singleOrNull { it.id == asset.id } == ReaderMediaAsset(
+                    asset.id, asset.kind, asset.displayFilename, asset.mimeType, asset.sizeBytes, "ready",
+                )
+            }) throw ProtocolException("Invalid ready declaration acknowledgement.")
+            return MediaDeclaration(emptySet(), readyReaderRecord = true)
+        }
+        val receipt = decode<MediaReceipt>(content)
+        if (!receipt.matches(memory, ready = false)) throw ProtocolException("Invalid declaration acknowledgement.")
+        return MediaDeclaration(receipt.assets.filter { it.state == "ready" }.mapTo(mutableSetOf()) { it.id })
+    }
+
+    fun uploadMedia(
+        memoryId: UUID,
+        asset: MediaAsset,
+        file: File,
+        cancellation: MediaCancellation,
+        progress: (Long) -> Unit = {},
+    ) {
+        if (!file.isFile || file.length() != asset.sizeBytes) throw LocalMediaException("The saved attachment is unavailable or changed.")
+        val url = memoryUrl(memoryId).newBuilder().addPathSegment("assets")
+            .addPathSegment(asset.id.toString()).addPathSegment("content").build()
+        val body = object : RequestBody() {
+            override fun contentType() = asset.mimeType.toMediaType()
+            override fun contentLength() = asset.sizeBytes
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) {
+                val input = try { file.inputStream() } catch (error: IOException) {
+                    throw LocalMediaException("Could not open the saved attachment.", error)
+                }
+                input.use {
+                    val buffer = ByteArray(64 * 1024)
+                    var sent = 0L
+                    while (true) {
+                        cancellation.check()
+                        val read = try { it.read(buffer) } catch (error: IOException) {
+                            throw LocalMediaException("Could not read the saved attachment.", error)
+                        }
+                        if (read == -1) break
+                        if (sent + read > asset.sizeBytes) throw LocalMediaException("The saved attachment size changed.")
+                        sink.write(buffer, 0, read)
+                        sent += read
+                        progress(sent)
+                    }
+                    if (sent != asset.sizeBytes) throw LocalMediaException("The saved attachment size changed.")
+                }
+            }
+        }
+        val receipt = decode<UploadReceipt>(request(url, "PUT", setOf(200, 201), body, cancellation, asset.kind.timeoutSeconds))
+        if (receipt.memoryId != memoryId || receipt.assetId != asset.id || receipt.state != "ready" ||
+            receipt.sizeBytes != asset.sizeBytes || receipt.sha256 != asset.sha256 || receipt.memoryState !in setOf("ready", "pending")
+        ) throw ProtocolException("Invalid upload acknowledgement.")
+    }
+
+    fun finalizeMedia(memory: MemoryCreate, cancellation: MediaCancellation) {
+        val url = memoryUrl(memory.id).newBuilder().addPathSegment("finalize").build()
+        val receipt = decode<MediaReceipt>(request(url, "POST", setOf(200), byteArrayOf().toRequestBody(), cancellation, timeoutSeconds = 60))
+        if (!receipt.matches(memory, ready = true)) throw ProtocolException("Invalid finalization acknowledgement.")
     }
 
     /** Reads every page of one journal day in ascending capture order. */
@@ -160,19 +234,31 @@ class CaptureApi(private val config: CaptureApiConfig) {
         method: String,
         expected: Set<Int>,
         body: RequestBody? = null,
+        cancellation: MediaCancellation? = null,
+        timeoutSeconds: Long? = null,
     ): String {
         val request = Request.Builder().url(url).method(method, body)
             .header("Authorization", "Bearer ${config.deviceToken}")
             .header("Accept", "application/json")
             .header("Cache-Control", "no-store")
             .build()
-        http.newCall(request).execute().use { response ->
-            val content = response.body?.string().orEmpty()
-            if (response.code !in expected) {
-                val error = runCatching { json.decodeFromString<ApiErrorBody>(content) }.getOrNull()
-                throw CaptureApiException(response.code, error?.detail?.takeIf { it in safeErrorDetails })
+        val call = (if (timeoutSeconds == null) http else mediaHttp).newCall(request)
+        if (timeoutSeconds != null) call.timeout().timeout(timeoutSeconds, TimeUnit.SECONDS)
+        cancellation?.attach(call)
+        try {
+            call.execute().use { response ->
+                val responseBody = response.body
+                val oversized = cancellation != null && responseBody?.source()?.request(256L * 1024 + 1) == true
+                val content = if (oversized) "" else responseBody?.string().orEmpty()
+                if (response.code !in expected) {
+                    val error = runCatching { json.decodeFromString<ApiErrorBody>(content) }.getOrNull()
+                    throw CaptureApiException(response.code, error?.detail?.takeIf { it in safeErrorDetails })
+                }
+                if (oversized) throw ProtocolException("Oversized media response.")
+                return content
             }
-            return content
+        } finally {
+            cancellation?.detach(call)
         }
     }
 
@@ -209,6 +295,7 @@ class CaptureApi(private val config: CaptureApiConfig) {
             "unauthorized", "insufficient_scope", "memory_not_found", "revision_not_found", "memory_id_conflict",
             "memory_deleted", "revision_conflict", "invalid_request", "invalid_cursor", "media_upload_unavailable",
             "request_too_large", "unsupported_media_type",
+            "upload_not_authorized", "upload_in_progress", "upload_superseded", "media_incomplete",
         )
     }
 }

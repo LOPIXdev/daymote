@@ -23,7 +23,7 @@ A pending row is removed only after a `200` or `201` whose body acknowledges tha
 - Capture-only devices (Wear, Shortcut) require a receipt with the same `id` and capture instant, and a parseable `received_at`.
 - Owner browser and phone require the full record to match `id`, capture instant, `capture_method`, `source`, `original_text`, the joined `original_transcript`, `transcript_segments` and `original_note`, with `state: "ready"` and a version of at least 1 when an initial review was sent. A replay after a later edit is accepted, because the fingerprint check on the server already proved that the initial review matched.
 
-Implementations: `createMemory` in `web/src/records.ts`, `CaptureApi.create` and `MemoryRecord.acknowledges` in Kotlin. A redirect, unparseable body, mismatched record or timeout leaves the row pending. These rules cover text and dictation. Attachment-bearing declarations return the pending media receipt and are acknowledged only by a matching finalize receipt ([API](api.md#media-transfer-sp32)); SP3.3 adds that to the client queues.
+The text and dictation implementations are `createMemory` in `web/src/records.ts` and `CaptureApi.create` and `MemoryRecord.acknowledges` in Kotlin. Redirects, unparseable bodies, mismatched records and timeouts leave the row pending. Attachment jobs require an exact finalization receipt. [Media API](api.md#media-transfer-sp32)
 
 ## Retry, pause and terminal states
 
@@ -74,3 +74,26 @@ What happens on the first send after migration:
 | Deleted | `409 memory_deleted`, kept locally until discarded |
 
 Queues written by SP1 clients used credential-derived scopes without a verified owner. They remain isolated under their old keys and are never sent. No DropI data is involved; the predecessor used different database and store names.
+
+## Durable media transfer
+
+Supply the stable memory UUID and capture instant and a stable UUID per original. Reuse them for the life of the draft. The library hashes the original and persists the complete manifest before local acceptance. New attachment jobs support up to eight originals and 160 MiB per memory. Each original is limited to 15 MiB for images, 25 MiB for audio and 80 MiB for video. Each installation's attachment queue is capped at 16 jobs and 320 MiB across locally stored scopes. The MIME allowlist follows the [media contract](media-contract.md).
+
+| State | Meaning |
+| --- | --- |
+| Pending | Original and metadata committed locally. Delivery can start or resume. |
+| Uploading | A delivery attempt is active. An asset reports bytes passed to the transport when available. A null value indicates indeterminate progress. |
+| Uploaded (asset only) | A digest-qualified response verified that the server accepted this asset. The local original stays available. |
+| Retryable | Connection loss, timeout, missing or mismatched receipt, concurrent upload, rate limit or transient server error. A full-file retry uses the same manifest and IDs. |
+| Blocked | Definitive rejection or a missing or invalid local original. The local job stays available for review or explicit discard. |
+| Auth paused | Requests stop for the affected credential generation after an auth or scope rejection. A verified replacement in the same scope or explicit retry can resume delivery. |
+| Cancelled | Delivery is paused by request. The local originals stay available until an item-specific retry or discard. |
+| Synced | The job's finalization was verified and its local acknowledgement was committed. The snapshot retains the most recent synced item for that scope. |
+
+Every attempt replays the declaration, validates its identity and manifest and uploads only outstanding originals. A ready reader declaration response without digests can skip the uploads and must still pass finalize. Upload receipts must confirm both IDs, size and digest. Finalization must match the memory ID, exact capture instant, a valid receipt timestamp, and all asset IDs, sizes, digests and ready states. Any interruption before committing that acknowledgement leaves a recoverable job. Explicit discard releases only the local copy. An already accepted server upload can finish after cancellation or discard.
+
+**Web.** Use `MediaTransfer` in `web/src/mediaTransfer.ts` with the active `Session`. Call `stage(draft, inputs)` with immutable Blobs and `start()` from the foreground workspace lifecycle. Use `snapshot()` and `subscribe()` for state and progress, and `retry(id?)`, `cancel(id)` and `discard(id)` for controls. `mediaStore.ts` adds IndexedDB v3 job, Blob and acknowledgement stores. It commits metadata and bytes in one strict-durability transaction, and removes both atomically with the final acknowledgement. Web Locks serialize staging and transfer across tabs on the origin. Staging requires a secure context with IndexedDB, SubtleCrypto and Web Locks. Web Crypto hashes one full file at a time, up to 80 MiB. Upload uses same-origin XHR with CSRF and real upload events. The app's CSP limits connections to its own origin, and the API serves its content endpoints directly. Retry runs while the page is visible and online and resumes on open, focus, visibility or reconnect. Closing the browser pauses delivery. Site-data clearing, eviction, storage denial and private browsing can remove or prevent staging. A successful transaction does not guarantee indefinite retention. Private bytes stay in IndexedDB and outside the service-worker shell cache.
+
+**Android.** Use `MediaOutbox` in `android/native` with `NativeRuntime` and the configured `DeviceConnection`. Call `enqueueMedia(connection, draft, inputs)` with an opener for each file or stream. After it returns the source reference may be released. Use `observeMedia`, `retryMedia`, `cancelMedia` and `discardMedia` for controls. SQLite v3 keeps media metadata separate from the existing text rows. Originals are copied, hashed and synced under app-private, non-backup storage before the queue commit. Files are released only after committing finalization or explicit local discard. Recovery removes unreferenced staging directories and retains queued originals following process death. WorkManager uses a connected-network media lane separate from text and preserves SF.3 unique-work replacement for manual retry. Foreground resume and retry can use a same-owner same-destination replacement credential. OkHttp streams in 64 KiB blocks and cancels in-flight calls when the worker stops or the active credential changes. OS scheduling, process lifetime and app-data removal affect delivery and retention.
+
+Both platforms set upload timeouts of two minutes for images, four for audio and ten for video, with a one-minute finalization timeout. V1 retries the bounded complete file. Camera, recorder, gallery, clipboard and playback UI are Part 2 work.

@@ -65,7 +65,8 @@ class MemoryStore:
         self, owner_id: str, memory: MemoryCreate, *, review: InitialReview | None = None, uploader: str | None = None,
     ) -> tuple[str, dict | None]:
         """Create or replay a memory. For an attachment-bearing memory, `uploader` (a device ID, or None for the
-        owner session) becomes the principal allowed to upload. An identical replay while pending rebinds it."""
+        owner session) becomes the principal allowed to upload. An identical device replay can replace an
+        inactive device of the same role, including after the last upload if the finalize reply was lost."""
         if review is not None and memory.assets:
             raise ValueError("An initial review requires a ready memory.")
         initial, fingerprint = initial_payload(memory, review)
@@ -78,8 +79,8 @@ class MemoryStore:
                 if existing["create_hash"] != fingerprint:
                     return "memory_id_conflict", None
                 record = memory_record(db, identity)
-                if record["state"] == "pending":
-                    bind_uploader(db, identity, uploader)
+                if initial["assets"] and uploader is not None and not replay_uploader(db, identity, uploader):
+                    return "upload_not_authorized", None
                 return "existing", record
 
             assets = initial["assets"]
@@ -316,6 +317,27 @@ def bind_uploader(db: sqlite3.Connection, identity: tuple[str, str], device_id: 
         INSERT INTO media_uploaders (owner_id, memory_id, device_id) VALUES (?, ?, ?)
         ON CONFLICT (owner_id, memory_id) DO UPDATE SET device_id = excluded.device_id
         """, (*identity, device_id))
+
+
+def replay_uploader(db: sqlite3.Connection, identity: tuple[str, str], uploader: str) -> bool:
+    binding = db.execute("""
+        SELECT b.device_id, old.role, old.expires_at, old.revoked_at, replacement.role AS replacement_role
+        FROM media_uploaders b
+        JOIN devices old ON old.id = b.device_id AND old.owner_id = b.owner_id
+        JOIN devices replacement ON replacement.id = ? AND replacement.owner_id = b.owner_id
+        WHERE b.owner_id = ? AND b.memory_id = ?
+          AND replacement.revoked_at IS NULL AND replacement.expires_at > unixepoch()
+        """, (uploader, *identity)).fetchone()
+    if binding is None:
+        return False
+    if binding["device_id"] == uploader:
+        return True
+    if binding["role"] != binding["replacement_role"] or (
+        binding["revoked_at"] is None and binding["expires_at"] > int(datetime.now(UTC).timestamp())
+    ):
+        return False
+    bind_uploader(db, identity, uploader)
+    return True
 
 
 def mark_ready(db: sqlite3.Connection, identity: tuple[str, str, str], size: int, sha256_hex: str) -> str:

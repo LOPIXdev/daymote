@@ -40,15 +40,15 @@ Re-enrollment issues a replacement device credential. Revoke the old device ID t
 | `POST /api/v1/memories/{id}/revisions` | Manual revision | Manual revision | Denied |
 | `DELETE /api/v1/memories/{id}` | Delete | Denied | Denied |
 | `PUT /api/v1/memories/{id}/assets/{asset_id}/content` | Any pending memory | Memories it declared | Memories it declared |
-| `GET /api/v1/memories/{id}/status`, `POST .../finalize` | Any | Any | Memories it declared |
+| `GET /api/v1/memories/{id}/status`, `POST .../finalize` | Any | Own pending uploads and any ready memory | Memories bound to it |
 | `GET`/`HEAD /api/v1/memories/{id}/assets/{asset_id}/content` | Read media | Read media | Denied |
 | `/api/v1/captures` (any method) | Retired, `404` | Retired, `404` | Retired, `404` |
 
-Capture-only create returns exactly `id`, `captured_at` and `received_at`, including after an authorized edit. Changed payloads and tombstones return the same generic `memory_id_conflict` for capture-only callers. Browser and phone receive the full authorized create/replay representation. The [Memory API](api.md) lists the complete error taxonomy.
+Capture-only text and dictation creates return `id`, `captured_at` and `received_at`, including after an authorized edit. Attachment declarations return a media receipt to capture-only callers. Changed payloads and tombstones return the same generic `memory_id_conflict` for capture-only callers. Browser and phone receive a media receipt for pending declarations and a full record for ready replays. [Memory API](api.md)
 
 Memory and revision handlers authorize the operation and resolve the resource under the authenticated owner. Phone's read/edit scopes cover owner's metadata and manual text revisions. Capture-only grants creation and the matching receipt. SP3.2 adds the dedicated `read_media` grant for original bytes and ranges. The owner session and phone credentials hold it; capture-only credentials do not. Destructive media operations remain owner-only through memory deletion.
 
-Pending uploads belong to the principal that declared the memory, recorded in `media_uploaders` (schema version 7) as a device ID or as the owner session. A device may upload, check status and finalize only its own pending memories, while the owner session may act on any. Unbound capture-only requests receive the same `404` as a missing memory. Revoking a device stops its uploads with `401`. A re-enrolled device takes over by replaying the exact original declaration, which requires every declared digest; a different payload conflicts. Only bytes matching the declared SHA-256 can ever become ready, whoever uploads them. File or object IDs, revision IDs and filenames never confer authority. Authorize every metadata, revision, staged upload, download, range and deletion handler before returning contents or signed access. Keep private media outside public web roots and service-worker caches.
+Pending uploads belong to the device or owner session recorded in `media_uploaders` (schema version 7). The owner can complete any upload without changing its binding. Another device can resume a device-bound upload only after the original credential is revoked or expires and only with the same role and an exact declaration replay. Pending status follows that binding and hides digests from other devices. The API requires the exact declared SHA-256 before accepting original bytes. Files remain outside public web roots and service-worker caches.
 
 ## SP1 migration and development
 
