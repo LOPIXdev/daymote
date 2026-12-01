@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 import stat
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
@@ -305,15 +306,15 @@ class MediaStorageTest(unittest.TestCase):
         self.assertEqual(self.media.status(self.owner, item.id, photo.id), {"state": "ready", "failure": None})
         self.assertEqual(self.files("staging"), [])
 
-        # Taken over after the old attempt renamed its verified file but before its ready commit.
-        def take_over(_path):
-            with self.storage.connection(write=True) as db:
-                db.execute("UPDATE asset_uploads SET staging_key = ?, started_at = ? WHERE owner_id = ? AND asset_id = ?",
-                           (uuid4().hex, "2026-12-01T10:00:00.000000Z", self.owner, str(audio.id)))
+        # The rename and ready transition now share the same database write lock.
+        def assert_reserved(_path):
+            with closing(sqlite3.connect(self.storage.path, timeout=0)) as competing:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    competing.execute("BEGIN IMMEDIATE")
+            raise Crash
 
-        with patch("backend.media_storage.sync_directory", side_effect=take_over), self.assertRaises(MediaError) as late:
+        with patch("backend.media_storage.sync_object_directory", side_effect=assert_reserved), self.assertRaises(Crash):
             self.media.store_original(self.owner, item.id, audio.id, chunked(MP3))
-        self.assertEqual(late.exception.code, "upload_superseded")
         self.assertEqual(self.media.status(self.owner, item.id, audio.id)["state"], "staging")
         self.assertIsNone(self.memories.get_memory(self.owner, item.id))
         # The renamed file holds verified manifest bytes, so recovery completes the asset without new input.
@@ -379,7 +380,10 @@ class MediaStorageTest(unittest.TestCase):
         for asset in (interrupted, corrupt, active):
             self.media.store_original(self.owner, memories[asset.id].id, asset.id, chunked(payloads[asset.id]))
             self.assertEqual(self.read(memories[asset.id].id, asset.id), payloads[asset.id])
-        self.assertEqual(self.media.reconcile().promoted, [])
+        repeated = self.media.reconcile()
+        self.assertEqual((repeated.promoted, repeated.interrupted, repeated.discarded_objects), ([], [], []))
+        self.assertEqual((repeated.removed_staging, repeated.removed_orphans), (0, 0))
+        self.assertTrue(unknown.exists())
 
         ready_key = self.memories.get_assets(self.owner, memories[active.id].id)[0]["storage_key"]
         (self.root_path / "objects" / ready_key[:2] / ready_key).unlink()
@@ -428,6 +432,19 @@ class MediaStorageTest(unittest.TestCase):
         self.assertEqual(len(self.files("objects")), 1)
         self.assertEqual(self.media.reconcile().removed_orphans, 1)
         self.assertEqual(self.files("objects"), [])
+
+    def test_reconcile_preserves_an_unreadable_pending_final_until_verification_can_run(self) -> None:
+        photo = manifest(PNG)
+        memory = self.declare(photo)
+        with patch("backend.media_storage.mark_ready", side_effect=Crash), self.assertRaises(Crash):
+            self.media.store_original(self.owner, memory.id, photo.id, chunked(PNG))
+        [original] = self.files("objects")
+        with patch("backend.media_storage.open_verified", side_effect=PermissionError):
+            report = self.media.reconcile()
+        self.assertEqual((report.unreadable_pending, report.promoted, report.discarded_objects), (1, [], []))
+        self.assertEqual(original.read_bytes(), PNG)
+        self.assertEqual(self.media.reconcile().promoted, [str(photo.id)])
+        self.assertEqual(self.read(memory.id, photo.id), PNG)
 
     def test_quota_disk_and_write_failures_never_produce_ready_state(self) -> None:
         video = MP4 + bytes(8192 - len(MP4))

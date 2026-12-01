@@ -1,3 +1,4 @@
+import logging
 import os
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -12,8 +13,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message, Receive, Scope, Send
 
 from backend.auth import API_PREFIX, Settings, login, logout, require_origin, verify_device
-from backend.media_policy import MediaPolicy, media_root_from_environment
-from backend.media_storage import MediaRoot, MediaStore
+from backend.maintenance import database_lock_path, exclusive_file
+from backend.media_policy import MediaPolicy, check_private_path, media_root_from_environment
+from backend.media_storage import MARKER, MediaRoot, MediaStore
 from backend.memory import DEFAULT_JOURNAL_ZONE
 from backend.media_api import router as media_router
 from backend.memory_api import require_empty_body, require_json, router as memories_router
@@ -22,6 +24,7 @@ from backend.storage import Storage
 
 MAX_REQUEST_BYTES = 256 * 1024
 Credential = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=128)]
+logger = logging.getLogger("uvicorn.error")
 
 
 class LoginBody(BaseModel):
@@ -32,20 +35,28 @@ class LoginBody(BaseModel):
 @asynccontextmanager
 async def lifespan(application: FastAPI):
     settings = Settings.from_environment()
-    storage = Storage(settings.db_path)
+    database = check_private_path(settings.db_path, "DAYMOTE_DB_PATH")
+    storage = Storage(database)
     memories = MemoryStore(storage, os.environ.get("DAYMOTE_JOURNAL_ZONE", DEFAULT_JOURNAL_ZONE))
     media_policy = MediaPolicy.from_environment()
-    media_root = media_root_from_environment(settings.db_path)
-    storage.initialize()
-    storage.activate_session_key(settings.session_key_id())
-    media = MediaStore(storage, MediaRoot(media_root, storage.owner_id()), media_policy)
-    # No request is in flight yet, so every staging attempt left by a previous process is interrupted.
-    media.reconcile()
-    application.state.media = media
-    application.state.settings = settings
-    application.state.storage = storage
-    application.state.memories = memories
-    yield
+    media_root = media_root_from_environment(database)
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file(database_lock_path(database), create=True):
+        storage.initialize()
+        root = MediaRoot(media_root, storage.owner_id())
+        with exclusive_file(root.path / MARKER):
+            storage.activate_session_key(settings.session_key_id())
+            media = MediaStore(storage, root, media_policy)
+            report = media.reconcile()
+            if report.missing_ready:
+                logger.error("Daymote media integrity check found %d unavailable originals.", len(report.missing_ready))
+            if report.unreadable_pending:
+                logger.error("Daymote media recovery could not read %d pending finals.", report.unreadable_pending)
+            application.state.media = media
+            application.state.settings = settings
+            application.state.storage = storage
+            application.state.memories = memories
+            yield
 
 
 class DaymoteApp(FastAPI):

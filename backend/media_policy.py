@@ -79,19 +79,23 @@ def is_link(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
 
 
-def check_media_root(root: Path, db_path: Path) -> Path:
-    """Refuse roots that are public, shared with source, predecessor-named, symlinked or a filesystem root."""
-    absolute = Path(os.path.abspath(root))
+def check_private_path(path: Path, label: str) -> Path:
+    """Refuse public, source, predecessor and linked locations."""
+    absolute = Path(os.path.abspath(path))
     resolved = absolute.resolve()
-    public = [REPOSITORY / "web", REPOSITORY / "backend", REPOSITORY / "android", REPOSITORY / "docs", REPOSITORY / "plan"]
     if absolute.parent == absolute or resolved.parent == resolved:
-        raise RuntimeError("DAYMOTE_MEDIA_ROOT cannot be a filesystem root.")
+        raise RuntimeError(f"{label} cannot be a filesystem root.")
     if any(is_link(component) for component in (absolute, *absolute.parents)):
-        raise RuntimeError("DAYMOTE_MEDIA_ROOT cannot be or pass through a symbolic link or junction.")
+        raise RuntimeError(f"{label} cannot be or pass through a symbolic link or junction.")
     if any(part.casefold().startswith("dropi") for part in resolved.parts):
-        raise RuntimeError("DAYMOTE_MEDIA_ROOT cannot use a predecessor (DropI) path.")
-    if resolved == REPOSITORY.resolve() or any(resolved == base.resolve() or resolved.is_relative_to(base.resolve()) for base in public):
-        raise RuntimeError("DAYMOTE_MEDIA_ROOT cannot be inside source, documentation or public web assets.")
+        raise RuntimeError(f"{label} cannot use a predecessor (DropI) path.")
+    if resolved.is_relative_to(REPOSITORY) and not resolved.is_relative_to(REPOSITORY / "data"):
+        raise RuntimeError(f"{label} cannot be inside source, documentation or public web assets.")
+    return resolved
+
+
+def check_media_root(root: Path, db_path: Path) -> Path:
+    resolved = check_private_path(root, "DAYMOTE_MEDIA_ROOT")
     database = Path(os.path.abspath(db_path)).resolve()
     if database.is_relative_to(resolved):
         raise RuntimeError("DAYMOTE_MEDIA_ROOT must be a dedicated directory, not the database location.")

@@ -53,6 +53,7 @@ class MediaApiBase(unittest.TestCase):
         self.owner_secret = secrets.token_urlsafe(32)
         self.enterContext(patch.dict(os.environ, {
             "DAYMOTE_DB_PATH": str(self.db_path), "DAYMOTE_OWNER_SECRET": self.owner_secret,
+            "DAYMOTE_MEDIA_ROOT": str(default_media_root(self.db_path)),
             "DAYMOTE_WEB_ORIGIN": ORIGIN, "DAYMOTE_SECURE_COOKIE": "false",
         }))
 
@@ -88,11 +89,20 @@ class MediaApiTest(MediaApiBase):
             _, phone = self.device()
             self.expect(client.post(API, json=memory, headers=phone), 201)
             self.expect(self.put(client, memory, image, PHOTO, phone), 201)
+            self.expect(client.post(finalize_path, headers=phone), 200)
             saved = self.objects()[0]
-            saved.write_bytes(PHOTO[:-1] + bytes([PHOTO[-1] ^ 1]))
-            self.expect(client.post(finalize_path, headers=phone), 500, "original_unavailable")
-            saved.unlink()
-            self.expect(client.post(finalize_path, headers=phone), 500, "original_unavailable")
+            url = content(memory, image)
+            for damage in ("same-size corruption", "missing"):
+                with self.subTest(damage=damage):
+                    if damage == "missing":
+                        saved.unlink()
+                    else:
+                        saved.write_bytes(PHOTO[:-1] + bytes([PHOTO[-1] ^ 1]))
+                    self.expect(client.get(url, headers=phone), 500, "original_unavailable")
+                    self.expect(client.get(url, headers={**phone, "Range": "bytes=0-7"}), 500, "original_unavailable")
+                    self.assertEqual(self.expect(client.head(url, headers=phone), 500).content, b"")
+                    self.expect(self.put(client, memory, image, PHOTO, phone), 500, "original_unavailable")
+                    self.expect(client.post(finalize_path, headers=phone), 500, "original_unavailable")
             saved.write_bytes(PHOTO)
             self.expect(client.post(finalize_path, headers=phone), 200)
 
@@ -388,14 +398,101 @@ def chunked(*parts: bytes) -> bytes:
 
 
 class LiveMediaHttpTest(MediaApiBase):
-    def wait_for(self, live, path, headers, state) -> None:
+    def wait_for(self, live, path, headers, state, asset_id=None) -> None:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             status, _, body = live.call("GET", path, headers)
-            if status == 200 and json.loads(body)["assets"][0]["state"] == state:
-                return
+            if status == 200:
+                assets = json.loads(body)["assets"]
+                if asset_id is None:
+                    assets = assets[:1]
+                if any((asset_id is None or row["id"] == asset_id) and row["state"] == state for row in assets):
+                    return
             time.sleep(0.02)
         self.fail(f"Asset never reached {state}")
+
+    def test_phase_journey_stream_retry_finalize_order_and_delete(self) -> None:
+        fixtures = Path(__file__).with_name("fixtures") / "sp34"
+        inputs = [(kind, mime, name, (fixtures / name).read_bytes()) for kind, mime, name in (
+            ("image", "image/png", "photo.png"), ("audio", "audio/wav", "tone.wav"),
+            ("video", "video/mp4", "clip.mp4"),
+        )]
+        declaration_items = [asset(data, kind, mime, name) for kind, mime, name, data in inputs]
+        media = declaration(*declaration_items)
+        media["captured_at"] = "2026-11-29T09:08:00.123456Z"
+        text = {"id": str(uuid4()), "captured_at": "2026-11-29T09:10:00.654321Z",
+                "source": "web", "capture_method": "text", "original_text": "Synthetic phase fixture"}
+        during = {**text, "id": str(uuid4()), "captured_at": "2026-11-29T09:09:00.654321Z"}
+        with LiveServer() as live:
+            device_id, phone = self.device()
+            _, separate = self.device("capture")
+            cookie, csrf = live_login(live, self.owner_secret)
+            owner = {"Origin": ORIGIN, "X-CSRF-Token": csrf, "Cookie": cookie}
+
+            def post(payload, auth):
+                return live.call("POST", API, {**auth, "Content-Type": "application/json"}, json.dumps(payload).encode())
+
+            def stream(item, data, *, read=True):
+                with live.open("PUT", content(media, item), {
+                    **phone, "Content-Type": item["mime_type"], "Transfer-Encoding": "chunked",
+                }) as connection:
+                    connection.sendall(chunked(*(data[index:index+257] for index in range(0, len(data), 257))))
+                    if read:
+                        status, body = read_response(connection)
+                        self.assertEqual(status, 201)
+                        self.assertEqual(json.loads(body)["sha256"], item["sha256"])
+                    else:
+                        # Let the server commit without consuming the upload response.
+                        self.wait_for(live, status_path, phone, "ready", item["id"])
+
+            self.assertEqual(post(text, owner)[0], 201)
+            self.assertEqual(post(media, phone)[0], 201)
+            status_path = f"{API}/{media['id']}/status"
+            finalize_path = f"{API}/{media['id']}/finalize"
+            self.assertEqual(live.call("GET", status_path, separate)[0], 404)
+            self.assertEqual(live.call("POST", finalize_path, phone)[0], 409)
+            self.assertEqual(live.call("GET", f"{API}/{media['id']}", owner)[0], 404)
+            photo, audio, video = declaration_items
+            data = inputs[0][3]
+            with live.open("PUT", content(media, photo), {
+                **phone, "Content-Type": photo["mime_type"], "Content-Length": str(len(data)),
+            }) as interrupted:
+                interrupted.sendall(data[:16])
+                self.wait_for(live, status_path, phone, "staging", photo["id"])
+                self.assertEqual(post(during, owner)[0], 201)
+                interrupted.shutdown(socket.SHUT_RDWR)
+            self.wait_for(live, status_path, phone, "failed", photo["id"])
+            stream(photo, data)
+            stream(audio, inputs[1][3])
+            stream(video, inputs[2][3], read=False)
+            self.assertEqual(post(media, phone)[0], 200)
+            status, _, body = live.call("POST", finalize_path, phone)
+            self.assertEqual(status, 200)
+            receipt = json.loads(body)
+            self.assertEqual((receipt["captured_at"], receipt["state"]), (media["captured_at"], "ready"))
+            self.assertEqual({row["id"]: row["sha256"] for row in receipt["assets"]},
+                             {row["id"]: row["sha256"] for row in declaration_items})
+            self.assertEqual(live.call("POST", finalize_path, phone)[2], body)
+            for item, (_, _, _, original) in zip(declaration_items, inputs):
+                path = content(media, item)
+                status, headers, raw = live.call("GET", path, owner)
+                self.assertEqual((status, headers["cache-control"], raw), (200, "no-store", original))
+                self.assertEqual(sha256(raw).hexdigest(), item["sha256"])
+                self.assertEqual(live.call("GET", path, separate)[0], 403)
+                self.assertEqual(live.call("GET", path)[0], 401)
+                self.assertEqual(live.call("GET", f"/media/{item['display_filename']}")[0], 404)
+            self.assertEqual(live.call("GET", content(media, video), {**phone, "Range": "bytes=0-15"})[2], inputs[2][3][:16])
+            self.assertEqual(post(text, owner)[0], 200)
+            self.assertEqual(post({**media, "captured_at": text["captured_at"]}, phone)[0], 409)
+            page = json.loads(live.call("GET", API + "?day=2026-11-29", owner)[2])
+            self.assertEqual([item["id"] for item in page["items"]], [media["id"], during["id"], text["id"]])
+            self.assertEqual(page["items"][2]["original_text"], text["original_text"])
+            self.assertTrue(app.state.storage.revoke_device(device_id, int(time.time())))
+            self.assertEqual(live.call("GET", content(media, photo), phone)[0], 401)
+            self.assertEqual(live.call("DELETE", f"{API}/{media['id']}", owner)[0], 204)
+            self.assertEqual(live.call("GET", content(media, photo), owner)[0], 404)
+            self.assertEqual(post(media, owner)[0], 409)
+            self.assertEqual(self.objects(), [])
 
     def test_real_http_streaming_concurrency_deletion_deadline_and_ranges(self) -> None:
         with TestClient(app):

@@ -1,6 +1,6 @@
 # Daymote media contract
 
-SP3.1 added the server-side private storage for original photo, audio and video files, with its lifecycle and recovery. SP3.2 adds authenticated HTTP transfer and retrieval on top of it; the routes, receipts and authorization are in the [API contract](api.md#media-transfer-sp32). SP3.3 adds the client transfer queues. There is no public or unauthenticated media URL. The attachment manifest itself is defined in the [storage contract](memory-contract.md).
+SP3.1 added private originals and their storage lifecycle. SP3.2 added authenticated binary transfer and retrieval, SP3.3 added durable client queues, and SP3.4 closes promotion and recovery races and adds verified storage snapshots. Media is served only by authenticated API routes. [API contract](api.md#media-transfer-sp32) · [Storage contract](memory-contract.md)
 
 Implementation: `backend/media_policy.py` (`MediaPolicy`, root checks, `signature_matches`), `backend/media_storage.py` (`MediaRoot`, `MediaStore`, `MediaError`, `ReconcileReport`) and `backend/media_api.py` (routes). Tests: `backend/tests/test_media_storage.py` and `backend/tests/test_media_api.py`.
 
@@ -9,12 +9,12 @@ Implementation: `backend/media_policy.py` (`MediaPolicy`, root checks, `signatur
 `DAYMOTE_MEDIA_ROOT` selects the private directory. By default it sits beside the database and is named after it, so `data/daymote.sqlite3` uses `data/daymote-media`. Startup refuses a root that:
 
 - is a filesystem root, or is or passes through a symbolic link or Windows junction;
-- is the repository root or lies inside `web/` (including `dist` and `public`), `backend/`, `android/`, `docs/` or `plan/`;
+- is in the repository outside its private `data/` directory;
 - contains the database file;
 - has a path component starting with `dropi` (any case);
 - is not empty and has no Daymote marker, contains unexpected entries, or carries the marker of another installation.
 
-The root is bound to one installation by a marker file holding the format version and the owner ID. Another database cannot adopt it, and reconciliation can never delete files belonging to another installation or an unrelated directory.
+The root is bound to one owner by a marker file holding the format version and the owner ID. The supported API and maintenance commands both take exclusive locks for the database and media marker so a second process cannot recover or scan a live pair. Each installation uses dedicated paths.
 
 Logical layout (the private absolute path is never returned or logged):
 
@@ -42,35 +42,36 @@ Readiness stays on `memory_assets.state` (`pending` or `ready`), so the SP2 cont
 1. In one transaction: resolve the asset by owner, memory and asset ID together; check that the caller is the bound uploader (`upload_not_authorized`); compare the request's `Content-Type` and any `Content-Length` with the manifest before reading a byte; refuse an active attempt (`upload_in_progress`); check limits, quotas and free space; record a new staging attempt. An attempt older than `stale_staging_seconds` is taken over and its staging file removed.
 2. Stream chunks into a new staging file opened exclusively, hashing as it goes. Stop as soon as the byte count passes the declared size. Check the signature once the first 64 bytes are available. Flush and `fsync`.
 3. Require the exact declared size, the declared SHA-256 and a signature matching the declared MIME type.
-4. Fence: if the asset was deleted (`asset_not_found`) or a newer attempt now owns it (`upload_superseded`), discard the staging file. Otherwise rename it to the final object path and sync the directory where supported.
-5. In one transaction: if the asset still exists and this attempt still owns it, delete the attempt and mark it ready; the memory becomes ready when its last asset is ready. If it was taken over after the rename, report `upload_superseded` without marking anything ready. The final file then holds bytes already verified against the manifest, so the active attempt or the next reconciliation completes the asset.
+4. Hold a SQLite write transaction from the final attempt check through rename, directory sync where supported, and the ready transition. A deleted asset returns `asset_not_found`. A replaced attempt returns `upload_superseded`. Either releases its staging file before promotion. In the same transaction, remove the completed attempt, mark its asset ready, and make the memory ready when its last asset is ready.
+5. Report the committed asset identity, size, digest and memory state. An owner deletion racing after commit takes effect for subsequent reads and finalize.
 
 Any rejection removes the staging file and records `failed`. A ready asset is never written again.
 
 | Repeat upload for a ready asset | Result |
 | --- | --- |
-| Same size and SHA-256 | `existing`; the stored file is not touched |
+| Same size and SHA-256, and original verifies | `existing`. The stored bytes stay immutable. |
+| Same incoming bytes, stored original missing or corrupt | `original_unavailable`. Keep any client copy. |
 | Any difference | `asset_conflict`; reading stops after the declared size |
 
 Bytes that do not match a pending asset's manifest give `size_mismatch`, `digest_mismatch` or `type_mismatch`. The asset stays pending and can be retried with the right bytes. The same asset ID cannot be declared in another memory (`asset_id_conflict` at create time).
 
 ## Crash windows and reconciliation
 
-SQLite and the filesystem cannot commit together, so SQLite is the source of truth and every window has a defined repair. `MediaStore.reconcile()` runs at startup, before requests are accepted, and treats every staging attempt as interrupted. `reconcile(active_after=...)` leaves attempts started at or after that instant alone. It lists files before reading metadata, so a file whose attempt is registered later cannot be taken for an orphan.
+SQLite is the source of truth. Startup and `backend.backup reconcile` hold the storage locks while `MediaStore.reconcile()` fences interrupted attempts and scans generated keys inside a write transaction. Runtime takeover is per asset after 15 minutes, beyond the 10-minute upload deadline. Startup and quiesced maintenance reclaim abandoned staging and unreferenced generated files across all assets. Pending manifests and verified originals stay until explicit owner deletion. This preserves same-ID recovery after an extended offline period. [Maintenance runbook](storage-maintenance.md)
 
 | Interrupted after | State found | Repair |
 | --- | --- | --- |
 | Attempt recorded, during staging | `staging` row, partial or no staging file | Mark `failed: interrupted`, remove the staging file |
-| Rename, before the ready commit | `staging` row, final object present | Re-verify size, SHA-256 and signature, then mark ready; otherwise remove the object and mark `failed: interrupted` |
+| Rename, before the ready commit | Pending row with final object | Re-verify size, SHA-256 and signature and promote valid bytes. Discard a proven invalid final and leave the declaration retryable. Retain an unreadable final for another verification attempt. |
 | Ready commit | Consistent | Nothing |
 | Delete commit, before file removal | Object or staging file with no row | Remove it |
-| Unexplained missing or wrong-size ready object | `ready` row without valid bytes | Report in `missing_ready`; never silently downgraded. SP3.4 owns the repair policy |
+| Missing or corrupt ready original | Ready metadata without verified bytes | Report unavailable originals at startup and return `500 original_unavailable` on download, identical PUT replay or finalize. Recover using a verified snapshot in a fresh destination. |
 
-Files in the private tree with names Daymote does not generate are counted as ignored and left alone.
+Unexpected names, links and special files are counted as ignored and left alone. Startup scanning reads the original set. Downloads verify the whole original in bounded chunks using the handle used for streaming, including HEAD and single-range requests. This adds read I/O per request, particularly on large videos. The runtime assumes exclusive ownership of the private files and immutable originals.
 
 ## Deletion and tombstones
 
-`MediaStore.delete_memory` records the memory tombstone and deletes its rows in one transaction, then removes the final and staging files. The owner `DELETE /api/v1/memories/{id}` route uses it. If a file cannot be removed, the next reconciliation removes it. An upload that is still streaming when its memory is deleted finds no asset at promotion, removes the bytes it renamed into place, and reports `asset_not_found`. Nothing is resurrected, and the tombstone keeps blocking the memory ID. Backups taken earlier can still contain deleted originals (see DQA-007).
+`MediaStore.delete_memory` commits the tombstone and deletes the metadata before unlinking originals and partial files. An upload that reaches promotion after the tombstone returns `asset_not_found` and discards its staging file before it can rename. Startup or quiesced reconciliation retries leftover unlinks. The tombstone prevents replay from recreating the memory. Independent historical snapshots can still contain deleted originals.
 
 ## Limits and quota
 
@@ -112,7 +113,7 @@ Everything else is rejected, including SVG, HTML, PDF, archives, executables, HE
 
 Originals are stored byte for byte. Nothing converts, transcodes, strips EXIF or removes location metadata. The server does not parse or log embedded metadata. `media_timestamp` stays a client claim.
 
-SP3.3 finalization reopens and verifies the size, SHA-256 and signature of each ready original in bounded chunks before acknowledging client cleanup. A ready file that is missing or corrupt fails finalization with `original_unavailable`. This preserves staged client originals while recovery is pending. Repair policy and coordinated backups are SP3.4 work. [Client transfer contract](client-contract.md#durable-media-transfer)
+Finalization reopens and verifies the size, SHA-256 and signature of each ready original in bounded chunks before acknowledging client cleanup. A missing or corrupt file returns `original_unavailable`, which preserves any staged client original while recovery is pending. [Client transfer contract](client-contract.md#durable-media-transfer) · [Backup and restore](storage-maintenance.md)
 
 ## Errors
 

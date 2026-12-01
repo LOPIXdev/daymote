@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,8 @@ class MediaError(Exception):
 class StoreResult:
     status: str  # "stored" for a new verified original, "existing" for an identical replay
     memory_state: str
+    size: int
+    digest: str
 
 
 @dataclass
@@ -53,6 +56,7 @@ class ReconcileReport:
     interrupted: list[str] = field(default_factory=list)
     discarded_objects: list[str] = field(default_factory=list)
     missing_ready: list[str] = field(default_factory=list)
+    unreadable_pending: int = 0
     removed_staging: int = 0
     removed_orphans: int = 0
     ignored_entries: int = 0
@@ -61,21 +65,24 @@ class ReconcileReport:
 class MediaRoot:
     """A private directory bound to exactly one Daymote installation (owner ID)."""
 
-    def __init__(self, path: Path, owner_id: str) -> None:
+    def __init__(self, path: Path, owner_id: str, *, create: bool = True) -> None:
         self.path = path
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create:
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
         if is_link(path) or not path.is_dir():
             raise RuntimeError("The media root must be a real directory.")
         entries = set(os.listdir(path))
         marker = path / MARKER
         if MARKER in entries:
             try:
+                if is_link(marker) or not marker.is_file():
+                    raise OSError("Invalid media marker.")
                 binding = json.loads(marker.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 raise RuntimeError("The media root marker is unreadable.") from None
             if binding != {"format": FORMAT, "owner_id": owner_id}:
                 raise RuntimeError("The media root belongs to another Daymote installation or format.")
-        elif entries:
+        elif entries or not create:
             raise RuntimeError("The media root must be empty or an existing Daymote media root.")
         else:
             descriptor = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | BINARY, 0o600)
@@ -87,10 +94,12 @@ class MediaRoot:
             raise RuntimeError("The media root contains unexpected entries.")
         for name in ("staging", "objects"):
             directory = path / name
-            directory.mkdir(mode=0o700, exist_ok=True)
+            if create:
+                directory.mkdir(mode=0o700, exist_ok=True)
             if is_link(directory) or not directory.is_dir():
                 raise RuntimeError("Media storage directories must be real directories.")
-        sync_directory(path)
+        if create:
+            sync_directory(path)
 
     def staging_path(self, key: str) -> Path:
         return self._inside(self.path / "staging", key, ".part")
@@ -116,7 +125,7 @@ class MediaRoot:
 
 
 class OriginalFile:
-    """An open, size-checked handle on a ready original. Stream it with `chunks()` and close it."""
+    """An open, verified handle on a ready original. Stream it with `chunks()` and close it."""
 
     def __init__(
         self, handle: BinaryIO, size: int, mime_type: str, digest: str, chunk_bytes: int, display_filename: str = "",
@@ -174,13 +183,10 @@ class MediaStore:
         if row is None or row["state"] != "ready" or row["memory_state"] != "ready":
             raise MediaError("asset_not_found")
         try:
-            descriptor = os.open(self.root.object_path(row["storage_key"]), os.O_RDONLY | BINARY | NOFOLLOW)
-        except OSError:
+            handle = open_verified(self.root.object_path(row["storage_key"]), row["size_bytes"],
+                                   row["sha256"], row["mime_type"], self.policy.chunk_bytes)
+        except (OSError, MediaError):
             raise MediaError("original_unavailable") from None
-        handle = os.fdopen(descriptor, "rb")
-        if os.fstat(descriptor).st_size != row["size_bytes"]:
-            handle.close()
-            raise MediaError("original_unavailable")
         return OriginalFile(handle, row["size_bytes"], row["mime_type"], row["sha256"], self.policy.chunk_bytes,
                             row["display_filename"])
 
@@ -207,12 +213,7 @@ class MediaStore:
                 """, parent).fetchall()
         if verify_ready and memory["state"] == "ready":
             for row in assets:
-                try:
-                    verified = verify_file(self.root.object_path(row["storage_key"]), row["size_bytes"],
-                                           row["sha256"], row["mime_type"], self.policy.chunk_bytes)
-                except OSError:
-                    verified = False
-                if not verified:
+                if not self._verified_object(row):
                     raise MediaError("original_unavailable")
         return {
             **dict(memory),
@@ -260,48 +261,37 @@ class MediaStore:
                     """, (owner_id, identity[2], staging_key, utc_stamp(self.clock())))
         if row["state"] == "ready":
             return self._replay(db_row=row, chunks=chunks)
-        if previous is not None:
-            remove(self.root.staging_path(previous))
 
-        staging = self.root.staging_path(staging_key)
+        staging = None
         try:
+            if previous is not None:
+                self._remove_key(self.root.staging_path, previous)
+            staging = self.root.staging_path(staging_key)
             size, digest = self._write_verified(staging, row, chunks)
-            lost = self._fence(identity, staging_key)
-            if lost is not None:
-                # The memory was deleted, or a newer attempt took over while this one was streaming.
-                raise MediaError(lost)
-            final = self.root.object_path(row["storage_key"], create_parent=True)
-            os.replace(staging, final)
-            sync_directory(final.parent)
+            # The same write transaction fences deletion, takeover and recovery through promotion.
+            # A crash after rename rolls back metadata and leaves a verifiable final for reconciliation.
+            with self.storage.connection(write=True) as db:
+                current = asset_row(db, identity)
+                if current is None:
+                    raise MediaError("asset_not_found")
+                if (current["upload_state"], current["staging_key"]) != ("staging", staging_key):
+                    raise MediaError("upload_superseded")
+                final = self.root.object_path(current["storage_key"], create_parent=True)
+                os.replace(staging, final)
+                sync_object_directory(final)
+                db.execute("DELETE FROM asset_uploads WHERE owner_id = ? AND asset_id = ?", identity[::2])
+                state = mark_ready(db, identity, size, digest)
         except MediaError as error:
-            remove(staging)
+            if staging is not None:
+                remove(staging)
             self._fail(owner_id, identity[2], staging_key, error.code)
             raise
         except Exception:
-            remove(staging)
+            if staging is not None:
+                remove(staging)
             self._fail(owner_id, identity[2], staging_key, "write_failed")
             raise MediaError("write_failed") from None
-
-        # Crash window: the verified original is final but the asset is still pending. Reconciliation completes it.
-        with self.storage.connection(write=True) as db:
-            current = asset_row(db, identity)
-            if current is None:
-                deleted = True
-            else:
-                deleted = False
-                if current["state"] == "ready":
-                    return StoreResult("existing", memory_state(db, identity))
-                if current["upload_state"] != "staging" or current["staging_key"] != staging_key:
-                    # Superseded after the rename. The final file holds verified, manifest-identical bytes, so the
-                    # active attempt or reconciliation can complete it; this attempt must not claim readiness.
-                    raise MediaError("upload_superseded")
-                db.execute("DELETE FROM asset_uploads WHERE owner_id = ? AND asset_id = ?", (owner_id, identity[2]))
-                state = mark_ready(db, identity, size, digest)
-        if deleted:
-            # The memory was deleted during the upload. Never resurrect it; drop the promoted bytes.
-            remove(final)
-            raise MediaError("asset_not_found")
-        return StoreResult("stored", state)
+        return StoreResult("stored", state, size, digest)
 
     def delete_memory(self, owner_id: str, memory_id: UUID) -> None:
         """Tombstone a memory, then remove its staged and final files. Reconciliation removes any leftovers."""
@@ -316,23 +306,22 @@ class MediaStore:
                 """, parent)]
             delete_memory_rows(db, parent)
         for key in objects:
-            remove(self.root.object_path(key))
+            self._remove_key(self.root.object_path, key)
         for key in staged:
-            remove(self.root.staging_path(key))
+            self._remove_key(self.root.staging_path, key)
 
     # -- recovery ------------------------------------------------------------------------------------------------
 
     def reconcile(self, *, active_after: datetime | None = None) -> ReconcileReport:
         """Bring files and metadata back to a defined state after a crash or an interrupted request.
 
-        With no argument (startup), every staging attempt is treated as interrupted. With `active_after`, attempts
-        started at or after that instant are left alone. Files are listed before metadata is read, so a file created
-        by an attempt registered later cannot be mistaken for an orphan.
+        Startup and maintenance hold the storage locks before interrupting all staging attempts.
+        A cutoff protects staged attempts registered at or after that instant.
         """
         report = ReconcileReport()
-        staged_files, object_files = self._listing(report)
         cutoff = active_after
         with self.storage.connection(write=True) as db:
+            staged_files, object_files = self._listing(report)
             rows = db.execute("""
                 SELECT a.owner_id, a.memory_id, a.id, a.storage_key, a.size_bytes, a.sha256, a.mime_type, a.state,
                        u.staging_key, u.state AS upload_state, u.started_at
@@ -346,18 +335,26 @@ class MediaStore:
                     active.add(row["staging_key"])
                     continue
                 if row["state"] == "ready":
-                    if row["storage_key"] not in object_files or not self._has_size(row["storage_key"], row["size_bytes"]):
+                    if not self._verified_object(row):
                         report.missing_ready.append(row["id"])
                     continue
                 if row["storage_key"] in object_files:
                     path = self.root.object_path(row["storage_key"])
-                    if verify_file(path, row["size_bytes"], row["sha256"], row["mime_type"], self.policy.chunk_bytes):
+                    try:
+                        with open_verified(path, row["size_bytes"], row["sha256"], row["mime_type"], self.policy.chunk_bytes):
+                            pass
+                    except MediaError:
+                        if self._remove_key(self.root.object_path, row["storage_key"]):
+                            report.discarded_objects.append(row["id"])
+                    except OSError:
+                        # A read error is not evidence of a digest mismatch.
+                        report.unreadable_pending += 1
+                    else:
+                        sync_object_directory(path)
                         db.execute("DELETE FROM asset_uploads WHERE owner_id = ? AND asset_id = ?", identity[::2])
                         mark_ready(db, identity, row["size_bytes"], row["sha256"])
                         report.promoted.append(row["id"])
                         continue
-                    remove(path)
-                    report.discarded_objects.append(row["id"])
                 if staging:
                     db.execute("""
                         UPDATE asset_uploads SET state = 'failed', failure = 'interrupted'
@@ -365,10 +362,10 @@ class MediaStore:
                         """, identity[::2])
                     report.interrupted.append(row["id"])
             live = {row["storage_key"] for row in rows}
-        for key in staged_files - active:
-            report.removed_staging += remove(self.root.staging_path(key))
-        for key in object_files - live:
-            report.removed_orphans += remove(self.root.object_path(key))
+            for key in staged_files - active:
+                report.removed_staging += self._remove_key(self.root.staging_path, key)
+            for key in object_files - live:
+                report.removed_orphans += self._remove_key(self.root.object_path, key)
         return report
 
     # -- internals -----------------------------------------------------------------------------------------------
@@ -377,7 +374,7 @@ class MediaStore:
         staged, objects = set(), set()
         for name in os.listdir(self.root.path / "staging"):
             key = name.removesuffix(".part")
-            if name.endswith(".part") and KEY.fullmatch(key):
+            if name.endswith(".part") and KEY.fullmatch(key) and regular_path(self.root.path / "staging" / name):
                 staged.add(key)
             else:
                 report.ignored_entries += 1
@@ -387,7 +384,7 @@ class MediaStore:
                 report.ignored_entries += 1
                 continue
             for name in os.listdir(directory):
-                if KEY.fullmatch(name) and name.startswith(prefix):
+                if KEY.fullmatch(name) and name.startswith(prefix) and regular_path(directory / name):
                     objects.add(name)
                 else:
                     report.ignored_entries += 1
@@ -451,18 +448,14 @@ class MediaStore:
             hasher.update(chunk)
         if total != db_row["size_bytes"] or hasher.hexdigest() != db_row["sha256"]:
             raise MediaError("asset_conflict")
+        verified = self._verified_object(db_row)
         with self.storage.connection() as db:
-            return StoreResult("existing", memory_state(db, (db_row["owner_id"], db_row["memory_id"], db_row["id"])))
-
-    def _fence(self, identity: tuple[str, str, str], staging_key: str) -> str | None:
-        """None while this attempt still owns the asset; otherwise the reason it lost ownership."""
-        with self.storage.connection() as db:
-            row = asset_row(db, identity)
-        if row is None:
-            return "asset_not_found"
-        if (row["upload_state"], row["staging_key"]) != ("staging", staging_key):
-            return "upload_superseded"
-        return None
+            state = memory_state(db, (db_row["owner_id"], db_row["memory_id"], db_row["id"]))
+        if state == "deleted":
+            raise MediaError("asset_not_found")
+        if not verified:
+            raise MediaError("original_unavailable")
+        return StoreResult("existing", state, total, db_row["sha256"])
 
     def _fail(self, owner_id: str, asset_id: str, staging_key: str, code: str) -> None:
         if code == "upload_superseded":
@@ -476,11 +469,19 @@ class MediaStore:
                 WHERE owner_id = ? AND asset_id = ? AND staging_key = ?
                 """, (failure, owner_id, asset_id, staging_key))
 
-    def _has_size(self, key: str, size: int) -> bool:
+    def _verified_object(self, row: sqlite3.Row) -> bool:
         try:
-            return os.stat(self.root.object_path(key), follow_symlinks=False).st_size == size
-        except OSError:
+            return verify_file(self.root.object_path(row["storage_key"]), row["size_bytes"],
+                               row["sha256"], row["mime_type"], self.policy.chunk_bytes)
+        except (OSError, MediaError):
             return False
+
+    @staticmethod
+    def _remove_key(path: Callable[[str], Path], key: str) -> int:
+        try:
+            return remove(path(key))
+        except MediaError:
+            return 0
 
 
 def asset_row(db: sqlite3.Connection, identity: tuple[str, str, str]) -> sqlite3.Row | None:
@@ -503,21 +504,50 @@ def memory_state(db: sqlite3.Connection, identity: tuple[str, str, str]) -> str:
     return row["state"] if row else "deleted"
 
 
-def verify_file(path: Path, size: int, digest: str, mime_type: str, chunk_bytes: int) -> bool:
+def regular_path(path: Path) -> bool:
     try:
-        descriptor = os.open(path, os.O_RDONLY | BINARY | NOFOLLOW)
-    except OSError:
+        return not is_link(path) and stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
         return False
+
+
+def open_verified(path: Path, size: int, digest: str, mime_type: str, chunk_bytes: int) -> BinaryIO:
+    if not regular_path(path):
+        raise MediaError("original_unavailable")
+    descriptor = os.open(path, os.O_RDONLY | BINARY | NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    handle = os.fdopen(descriptor, "rb")
     hasher, total, head = sha256(), 0, b""
-    with os.fdopen(descriptor, "rb") as handle:
+    try:
+        file_state = os.fstat(descriptor)
+        if not stat.S_ISREG(file_state.st_mode) or file_state.st_size != size:
+            raise MediaError("original_unavailable")
         while chunk := handle.read(chunk_bytes):
             if not head:
                 head = chunk[:SNIFF_BYTES]
             total += len(chunk)
             if total > size:
-                return False
+                raise MediaError("original_unavailable")
             hasher.update(chunk)
-    return total == size and hasher.hexdigest() == digest and signature_matches(mime_type, head)
+        if total != size or hasher.hexdigest() != digest or not signature_matches(mime_type, head):
+            raise MediaError("original_unavailable")
+        handle.seek(0)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
+def verify_file(path: Path, size: int, digest: str, mime_type: str, chunk_bytes: int) -> bool:
+    try:
+        with open_verified(path, size, digest, mime_type, chunk_bytes):
+            return True
+    except (OSError, MediaError):
+        return False
+
+
+def sync_object_directory(path: Path) -> None:
+    sync_directory(path.parent)
+    sync_directory(path.parent.parent)
 
 
 def remove(path: Path) -> int:

@@ -142,12 +142,11 @@ async def upload_content(
         ))
     except MediaError as error:
         raise media_error(error, principal) from None
-    asset = next(item for item in media.receipt(principal.owner_id, memory_id)["assets"] if item["id"] == str(asset_id))
     if result.status == "existing":
         response.status_code = 200
     return UploadReceipt(
-        memory_id=memory_id, asset_id=asset_id, state=asset["state"], size_bytes=asset["size_bytes"],
-        sha256=asset["sha256"], memory_state=result.memory_state,
+        memory_id=memory_id, asset_id=asset_id, state="ready", size_bytes=result.size,
+        sha256=result.digest, memory_state=result.memory_state,
     )
 
 

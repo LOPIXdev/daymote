@@ -46,7 +46,7 @@ handle /api/v1/* {
 }
 ```
 
-The API process stays single-worker with its own body limits; the proxy limits are defense in depth. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, the media root and backups outside the web root. Back up the database and its media root together; the SQLite-only backup tool does not copy originals until SP3.4. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
+The API process stays single-worker with its own body limits. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep credentials, database storage, the media root and backups outside the web root. The API holds an exclusive database sidecar lock and an exclusive lock on the media marker through shutdown. Keep both lock paths stable. Stop the API before taking a coordinated SQLite and originals snapshot or running explicit reconciliation. [Storage maintenance and restore](storage-maintenance.md) · [Deferred QA](DEFERRED_QA_REGISTER.md)
 
 ## Android builds
 

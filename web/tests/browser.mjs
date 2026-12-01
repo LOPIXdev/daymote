@@ -503,7 +503,7 @@ try {
   await server?.close()
   await service?.()
   for (const db of [primaryDb, otherDb]) {
-    for (const suffix of ['', '-shm', '-wal', '-journal']) await rm(db + suffix, { force: true })
+    for (const suffix of ['', '-shm', '-wal', '-journal', '.daymote-lock']) await rm(db + suffix, { force: true })
     // The API keeps each database's private media root beside it (SP3.1).
     await rm(db.replace(/\.sqlite3$/, '-media'), { recursive: true, force: true })
   }
