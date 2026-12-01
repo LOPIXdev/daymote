@@ -9,11 +9,12 @@ from zoneinfo import ZoneInfo, available_timezones
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from backend.storage import utc_stamp
+from backend.time_values import utc_stamp
 
 DEFAULT_JOURNAL_ZONE = "Europe/Istanbul"
 MAX_ASSETS = 8
 MAX_DAY_PAGE = 100
+MAX_RANGE_DAYS = 31
 CAPTURE_TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -213,4 +214,17 @@ class RevisionWrite(BaseModel):
             raise ValueError("A manual revision or proposal requires text or a note.")
         elif (self.kind == "ai_proposal") != (self.provenance is not None):
             raise ValueError("Supply generator provenance for AI proposals.")
+        return self
+
+
+class InitialReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: Text | None = None
+    note: Text | None = None
+
+    @model_validator(mode="after")
+    def check_content(self):
+        if self.text is None and self.note is None:
+            raise ValueError("A review requires text or a note.")
         return self

@@ -1,6 +1,6 @@
 # Daymote runtime and product isolation
 
-SP1.2 gives the imported capture foundation its own configuration and storage. Web, phone, and standalone Wear OS still use `/api/v1` and its inherited capture contract. Use a dedicated Daymote origin and credentials. The [DropI reference tree](reference/dropi/README.md) documents the predecessor for provenance.
+SP1.2 gives the imported capture foundation its own configuration and storage. SP2.3 adds the canonical [Memory API](api.md). Existing web, phone and standalone Wear transports still speak the inherited capture contract until SP2.4. Use a dedicated Daymote origin and credentials. The [DropI reference tree](reference/dropi/README.md) documents the predecessor for provenance.
 
 ## Local defaults
 
@@ -26,6 +26,7 @@ npm.cmd --prefix web ci
 
 - `DAYMOTE_DB_PATH` defaults to `./data/daymote.sqlite3` relative to the API process. Use dedicated private storage for each Daymote environment. For isolated checks use a fresh temporary absolute path.
 - `DAYMOTE_JOURNAL_ZONE` defaults to `Europe/Istanbul`. Use a valid IANA zone name. Python uses `zoneinfo` with pinned `tzdata` as fallback on Windows. The SQLite migration and journal rules are in the [memory contract](memory-contract.md).
+- `DAYMOTE_ENABLE_CAPTURE_BRIDGE` defaults to `false`. Set it to `true` only for disposable loopback HTTP checks with the existing clients. HTTPS and native LAN debug use the canonical API. The browser smoke harness opts into the bridge on its own fixture.
 - `DAYMOTE_SECURE_COOKIE` defaults to `true` and requires an explicit HTTPS `DAYMOTE_WEB_ORIGIN`. For disposable loopback HTTP, set it to `false` and use the exact web address from the table. The development origin is the default in that mode. Set the exact preview origin for preview use.
 - From the repository root, start the configured API with `.\.venv\Scripts\python.exe -m backend.run`. Start Vite with `npm.cmd --prefix web run dev`. For the production build use `npm.cmd --prefix web run build`, followed by `npm.cmd --prefix web run preview`.
 - The explicit `backend.run --lan-debug <private-IPv4> --lan-provision <phone|capture>` mode listens on port `18470`, issues one disposable token and uses temporary SQLite. Only debug Android manifests allow cleartext. Release Android provisioning requires HTTPS. Normal API startup binds to loopback.

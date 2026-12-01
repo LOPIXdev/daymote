@@ -3,19 +3,35 @@
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from backend.memory import DEFAULT_JOURNAL_ZONE, MAX_DAY_PAGE, MemoryCreate, RevisionWrite, iana_zone, journal_day_windows
-from backend.storage import Storage, utc_stamp
+from backend.memory import (
+    DEFAULT_JOURNAL_ZONE, MAX_DAY_PAGE, MAX_RANGE_DAYS, InitialReview, MemoryCreate, RevisionWrite,
+    iana_zone, journal_day_windows,
+)
+from backend.time_values import utc_stamp
+
+if TYPE_CHECKING:
+    from backend.storage import Storage
 
 MEMORY_VIEW = """
     SELECT memories.*,
         (SELECT id FROM memory_assets
          WHERE owner_id = memories.owner_id AND memory_id = memories.id AND original_audio = 1) AS original_audio_asset_id,
-        (SELECT id FROM memory_revisions
-         WHERE owner_id = memories.owner_id AND memory_id = memories.id AND result_version = memories.version) AS current_revision_id
+        (SELECT json_object(
+            'id', id, 'kind', kind, 'provenance', provenance, 'input_version', input_version,
+            'source_revision_id', source_revision_id, 'result_version', result_version,
+            'created_at', created_at, 'text', text, 'note', note
+         ) FROM memory_revisions
+         WHERE owner_id = memories.owner_id AND memory_id = memories.id AND result_version = memories.version) AS current_revision,
+        (SELECT json_group_array(json_object(
+            'id', id, 'kind', kind, 'display_filename', display_filename, 'mime_type', mime_type,
+            'size_bytes', size_bytes, 'media_timestamp', media_timestamp, 'state', state
+         ) ORDER BY id) FROM memory_assets
+         WHERE owner_id = memories.owner_id AND memory_id = memories.id) AS assets
     FROM memories
 """
 
@@ -25,29 +41,32 @@ class RevisionConflict(ValueError):
 
 
 @dataclass(frozen=True)
-class DayCursor:
+class MemoryCursor:
     owner_id: str
-    day: date
+    first_day: date
+    last_day: date
     zone: str
     captured_at: str
     id: UUID
 
 
 @dataclass(frozen=True)
-class DayPage:
+class MemoryPage:
     items: list[dict]
-    next_cursor: DayCursor | None
+    next_cursor: MemoryCursor | None
 
 
 class MemoryStore:
-    def __init__(self, storage: Storage, journal_zone: str = DEFAULT_JOURNAL_ZONE) -> None:
+    def __init__(self, storage: "Storage", journal_zone: str = DEFAULT_JOURNAL_ZONE) -> None:
         self.storage = storage
         self.journal_zone = iana_zone(journal_zone)
 
-    def create_memory(self, owner_id: str, memory: MemoryCreate) -> tuple[str, dict | None]:
-        initial = memory.snapshot()
-        payload = json.dumps(initial, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-        fingerprint = sha256(payload.encode("ascii")).digest()
+    def create_memory(
+        self, owner_id: str, memory: MemoryCreate, *, review: InitialReview | None = None,
+    ) -> tuple[str, dict | None]:
+        if review is not None and memory.assets:
+            raise ValueError("An initial review requires a ready memory.")
+        initial, fingerprint = initial_payload(memory, review)
         identity = (owner_id, str(memory.id))
         with self.storage.connection(write=True) as db:
             if db.execute("SELECT 1 FROM deleted_memories WHERE owner_id = ? AND id = ?", identity).fetchone():
@@ -67,33 +86,10 @@ class MemoryStore:
                     (owner_id, *asset_ids),
                 ).fetchone():
                     return "asset_id_conflict", None
-            db.execute("""
-                INSERT INTO memories (
-                    owner_id, id, capture_method, source, captured_at, received_at, capture_offset_minutes, capture_zone,
-                    original_text, original_transcript, transcript_segments, original_note, create_hash, state
-                ) VALUES (
-                    :owner_id, :id, :capture_method, :source, :captured_at, :received_at, :capture_offset_minutes,
-                    :capture_zone, :original_text, :original_transcript, :transcript_segments, :original_note,
-                    :create_hash, :state
-                )
-                """, {
-                    **initial, "owner_id": owner_id, "received_at": utc_stamp(datetime.now(UTC)),
-                    "transcript_segments": json.dumps(initial["transcript_segments"], ensure_ascii=True),
-                    "create_hash": fingerprint, "state": "pending" if assets else "ready",
-                })
-            for asset in assets:
-                db.execute("""
-                    INSERT INTO memory_assets (
-                        owner_id, memory_id, id, kind, display_filename, mime_type, size_bytes, sha256,
-                        media_timestamp, original_audio, storage_key, state
-                    ) VALUES (
-                        :owner_id, :memory_id, :id, :kind, :display_filename, :mime_type, :size_bytes, :sha256,
-                        :media_timestamp, :original_audio, :storage_key, 'pending'
-                    )
-                    """, {
-                        **asset, "owner_id": owner_id, "memory_id": str(memory.id), "storage_key": uuid4().hex,
-                        "original_audio": int(asset["id"] == initial["original_audio_asset_id"]),
-                    })
+            received_at = utc_stamp(datetime.now(UTC))
+            insert_memory(db, owner_id, initial, fingerprint, received_at)
+            if review is not None:
+                seed_revision(db, identity, review, received_at, str(uuid4()), "owner_manual")
             return "created", memory_record(db, identity)
 
     def get_memory(self, owner_id: str, memory_id: UUID, *, include_pending: bool = False) -> dict | None:
@@ -134,10 +130,8 @@ class MemoryStore:
             return "ready"
 
     def delete_memory(self, owner_id: str, memory_id: UUID) -> None:
-        identity = (owner_id, str(memory_id))
         with self.storage.connection(write=True) as db:
-            db.execute("INSERT INTO deleted_memories VALUES (?, ?) ON CONFLICT DO NOTHING", identity)
-            db.execute("DELETE FROM memories WHERE owner_id = ? AND id = ?", identity)
+            delete_memory_rows(db, (owner_id, str(memory_id)))
 
     def get_revision(self, owner_id: str, memory_id: UUID, revision_id: UUID) -> dict | None:
         with self.storage.connection() as db:
@@ -183,20 +177,40 @@ class MemoryStore:
             return dict(row)
 
     def list_day(
-        self, owner_id: str, day: date, *, limit: int = 50, after: DayCursor | None = None
-    ) -> DayPage:
+        self, owner_id: str, day: date, *, limit: int = 50, after: MemoryCursor | None = None
+    ) -> MemoryPage:
+        return self.list_range(owner_id, day, day, limit=limit, after=after)
+
+    def list_range(
+        self, owner_id: str, first_day: date, last_day: date, *, limit: int = 50, after: MemoryCursor | None = None,
+    ) -> MemoryPage:
         if type(limit) is not int or not 1 <= limit <= MAX_DAY_PAGE:
             raise ValueError(f"Day page limit must be between 1 and {MAX_DAY_PAGE}.")
-        if type(day) is not date:
-            raise ValueError("Provide a calendar date.")
-        windows = journal_day_windows(day, self.journal_zone)
+        if type(first_day) is not date or type(last_day) is not date:
+            raise ValueError("Provide calendar dates.")
+        days = (last_day - first_day).days + 1
+        if not 1 <= days <= MAX_RANGE_DAYS:
+            raise ValueError("Journal range is invalid.")
+        windows = sorted(
+            window for offset in range(days)
+            for window in journal_day_windows(first_day + timedelta(days=offset), self.journal_zone)
+        )
+        merged: list[tuple[str, str]] = []
+        for low, high in windows:
+            if merged and low <= merged[-1][1]:
+                start, end = merged[-1]
+                merged[-1] = start, max(end, high)
+            else:
+                merged.append((low, high))
         position = ""
         position_params = ()
         if after is not None:
-            if (after.owner_id, after.day, after.zone) != (owner_id, day, self.journal_zone.key):
+            if (after.owner_id, after.first_day, after.last_day, after.zone) != (
+                owner_id, first_day, last_day, self.journal_zone.key,
+            ):
                 raise ValueError("Cursor does not match the journal query.")
             if not isinstance(after.id, UUID) or not any(
-                valid_day_position(after.captured_at, start, end) for start, end in windows
+                valid_day_position(after.captured_at, start, end) for start, end in merged
             ):
                 raise ValueError("Cursor is outside the journal day.")
             position = "AND (captured_at, id) > (?, ?)"
@@ -204,7 +218,7 @@ class MemoryStore:
         rows = []
         with self.storage.connection() as db:
             db.execute("BEGIN")
-            for start, end in windows:
+            for start, end in merged:
                 rows.extend(db.execute(
                     f"""{MEMORY_VIEW}
                         WHERE owner_id = ? AND state = 'ready' AND captured_at >= ? AND captured_at < ?
@@ -216,8 +230,63 @@ class MemoryStore:
         next_cursor = None
         if len(rows) > limit:
             last = rows[limit - 1]
-            next_cursor = DayCursor(owner_id, day, self.journal_zone.key, last["captured_at"], UUID(last["id"]))
-        return DayPage([decode_memory(row) for row in rows[:limit]], next_cursor)
+            next_cursor = MemoryCursor(
+                owner_id, first_day, last_day, self.journal_zone.key, last["captured_at"], UUID(last["id"]),
+            )
+        return MemoryPage([decode_memory(row) for row in rows[:limit]], next_cursor)
+
+
+def initial_payload(memory: MemoryCreate, review: InitialReview | None = None) -> tuple[dict, bytes]:
+    initial = memory.snapshot()
+    if review is not None:
+        initial["initial_review"] = review.model_dump(mode="json")
+    payload = json.dumps(initial, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return initial, sha256(payload.encode("ascii")).digest()
+
+
+def insert_memory(
+    db: sqlite3.Connection, owner_id: str, initial: dict, fingerprint: bytes, received_at: str,
+) -> None:
+    assets = initial["assets"]
+    db.execute("""
+        INSERT INTO memories (
+            owner_id, id, capture_method, source, captured_at, received_at, capture_offset_minutes, capture_zone,
+            original_text, original_transcript, transcript_segments, original_note, create_hash, state
+        ) VALUES (
+            :owner_id, :id, :capture_method, :source, :captured_at, :received_at, :capture_offset_minutes,
+            :capture_zone, :original_text, :original_transcript, :transcript_segments, :original_note,
+            :create_hash, :state
+        )
+        """, {
+            **initial, "owner_id": owner_id, "received_at": received_at,
+            "transcript_segments": json.dumps(initial["transcript_segments"], ensure_ascii=True),
+            "create_hash": fingerprint, "state": "pending" if assets else "ready",
+        })
+    for asset in assets:
+        db.execute("""
+            INSERT INTO memory_assets (
+                owner_id, memory_id, id, kind, display_filename, mime_type, size_bytes, sha256,
+                media_timestamp, original_audio, storage_key, state
+            ) VALUES (
+                :owner_id, :memory_id, :id, :kind, :display_filename, :mime_type, :size_bytes, :sha256,
+                :media_timestamp, :original_audio, :storage_key, 'pending'
+            )
+            """, {
+                **asset, "owner_id": owner_id, "memory_id": initial["id"], "storage_key": uuid4().hex,
+                "original_audio": int(asset["id"] == initial["original_audio_asset_id"]),
+            })
+
+
+def seed_revision(
+    db: sqlite3.Connection, identity: tuple[str, str], review: InitialReview,
+    created_at: str, revision_id: str, provenance: str,
+) -> None:
+    db.execute("""
+        INSERT INTO memory_revisions (
+            owner_id, memory_id, id, kind, provenance, input_version, result_version, created_at, text, note
+        ) VALUES (?, ?, ?, 'manual', ?, 0, 1, ?, ?, ?)
+        """, (*identity, revision_id, provenance, created_at, review.text, review.note))
+    db.execute("UPDATE memories SET version = 1 WHERE owner_id = ? AND id = ?", identity)
 
 
 def valid_day_position(value: str, start: str, end: str) -> bool:
@@ -233,6 +302,9 @@ def decode_memory(row: sqlite3.Row) -> dict:
     result = dict(row)
     del result["create_hash"]
     result["transcript_segments"] = json.loads(result["transcript_segments"])
+    result["assets"] = json.loads(result["assets"])
+    result["current_revision"] = json.loads(result["current_revision"]) if result["current_revision"] else None
+    result["current_revision_id"] = result["current_revision"]["id"] if result["current_revision"] else None
     return result
 
 
@@ -248,3 +320,8 @@ def revision_record(db: sqlite3.Connection, parent: tuple[str, str], revision_id
     return db.execute(
         "SELECT * FROM memory_revisions WHERE owner_id = ? AND memory_id = ? AND id = ?", (*parent, revision_id)
     ).fetchone()
+
+
+def delete_memory_rows(db: sqlite3.Connection, identity: tuple[str, str]) -> None:
+    db.execute("INSERT INTO deleted_memories VALUES (?, ?) ON CONFLICT DO NOTHING", identity)
+    db.execute("DELETE FROM memories WHERE owner_id = ? AND id = ?", identity)

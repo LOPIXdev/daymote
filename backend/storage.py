@@ -2,13 +2,13 @@ import hmac
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from backend.memory_schema import TABLES as MEMORY_TABLES
-from backend.memory_schema import VERSION as SCHEMA_VERSION
-from backend.memory_schema import create_memory_schema
+from backend.legacy_storage import migrate_legacy_captures
+from backend.memory_schema import TABLES as MEMORY_TABLES, create_memory_schema
+
+SCHEMA_VERSION = 4
 
 BRIDGE_COLUMNS = {
     "owner": ("singleton", "id", "session_key_id"),
@@ -17,10 +17,6 @@ BRIDGE_COLUMNS = {
     "sessions": ("token_hash", "owner_id", "expires_at"),
     "devices": ("id", "owner_id", "role", "token_hash", "expires_at", "revoked_at"),
 }
-
-
-def utc_stamp(value: datetime) -> str:
-    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 class Storage:
@@ -46,7 +42,7 @@ class Storage:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 1 and not migrate_sp1:
                 raise RuntimeError("Explicit migrate-sp1 is required for isolated Daymote SP1 databases.")
-            if version not in (0, 1, 2, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
                 raise RuntimeError("Unsupported Daymote database schema version.")
             # A schema version alone cannot establish provenance. Require an explicit
             # migration and accept only the expected baseline table/column layout.
@@ -54,18 +50,24 @@ class Storage:
                 "SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
             )}
             if version == SCHEMA_VERSION:
-                if not (MEMORY_TABLES | BRIDGE_COLUMNS.keys()) <= {name for kind, name in objects if kind == "table"}:
+                tables = {name for kind, name in objects if kind == "table"}
+                if not (MEMORY_TABLES | {"owner", "sessions", "devices", "legacy_capture_replays"}) <= tables:
                     raise RuntimeError("Incomplete Daymote database schema.")
                 self._owner_id(db)
                 return
-            if version == 2:
+            if version in (2, 3):
                 expected_objects = {("table", table) for table in BRIDGE_COLUMNS} | {("index", "captures_by_owner")}
-                if objects != expected_objects or not has_columns(db, BRIDGE_COLUMNS):
-                    raise RuntimeError("Unexpected Daymote SP2.1 database layout.")
+                expected_layout = objects == expected_objects if version == 2 else (
+                    expected_objects | {("table", table) for table in MEMORY_TABLES}
+                ) <= objects
+                if not expected_layout or not has_columns(db, BRIDGE_COLUMNS):
+                    raise RuntimeError("Unexpected Daymote capture database layout.")
                 self._owner_id(db)
                 if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
-                    raise RuntimeError("Invalid ownership references in Daymote SP2.1 database.")
-                create_memory_schema(db)
+                    raise RuntimeError("Invalid ownership references in Daymote database.")
+                if version == 2:
+                    create_memory_schema(db)
+                migrate_legacy_captures(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
             if version == 1:
@@ -136,6 +138,7 @@ class Storage:
                 db.execute("DROP TABLE sp1_captures")
                 db.execute("DROP TABLE sp1_deleted_captures")
             create_memory_schema(db)
+            migrate_legacy_captures(db)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
@@ -148,49 +151,6 @@ class Storage:
     def owner_id(self) -> str:
         with self.connection() as db:
             return self._owner_id(db)
-
-    def create_capture(
-        self, owner_id: str, fields: dict[str, str], create_hash: bytes
-    ) -> tuple[str, dict[str, str] | None]:
-        with self.connection(write=True) as db:
-            params = (owner_id, fields["id"])
-            if db.execute("SELECT 1 FROM deleted_captures WHERE owner_id = ? AND id = ?", params).fetchone():
-                return "capture_deleted", None
-
-            existing = db.execute("SELECT * FROM captures WHERE owner_id = ? AND id = ?", params).fetchone()
-            if existing is not None:
-                if existing["create_hash"] != create_hash:
-                    return "capture_id_conflict", None
-                return "existing", public_capture(existing)
-
-            record = {**fields, "received_at": utc_stamp(datetime.now(UTC))}
-            db.execute("""
-                INSERT INTO captures
-                    (owner_id, id, raw_text, text, captured_at, received_at, source, input_type, create_hash)
-                VALUES
-                    (:owner_id, :id, :raw_text, :text, :captured_at, :received_at, :source, :input_type, :create_hash)
-                """, {**record, "create_hash": create_hash, "owner_id": owner_id})
-            return "created", record
-
-    def list_captures(self, owner_id: str) -> list[dict[str, str]]:
-        with self.connection() as db:
-            rows = db.execute(
-                "SELECT * FROM captures WHERE owner_id = ? ORDER BY captured_at DESC, id ASC", (owner_id,)
-            )
-            return [public_capture(row) for row in rows]
-
-    def edit_capture(self, owner_id: str, capture_id: str, text: str) -> dict[str, str] | None:
-        with self.connection(write=True) as db:
-            row = db.execute(
-                "UPDATE captures SET text = ? WHERE owner_id = ? AND id = ? RETURNING *",
-                (text, owner_id, capture_id),
-            ).fetchone()
-            return public_capture(row) if row is not None else None
-
-    def delete_capture(self, owner_id: str, capture_id: str) -> None:
-        with self.connection(write=True) as db:
-            db.execute("INSERT INTO deleted_captures VALUES (?, ?) ON CONFLICT DO NOTHING", (owner_id, capture_id))
-            db.execute("DELETE FROM captures WHERE owner_id = ? AND id = ?", (owner_id, capture_id))
 
     def activate_session_key(self, key_id: bytes) -> None:
         with self.connection(write=True) as db:
@@ -247,12 +207,6 @@ class Storage:
             return db.execute(
                 "UPDATE devices SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?", (now, device_id)
             ).rowcount == 1
-
-
-def public_capture(row: sqlite3.Row) -> dict[str, str]:
-    record = dict(row)
-    del record["owner_id"], record["create_hash"]
-    return record
 
 
 def has_columns(db: sqlite3.Connection, expected: dict[str, tuple[str, ...]]) -> bool:

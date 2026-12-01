@@ -50,6 +50,7 @@ def main() -> None:
             DAYMOTE_DB_PATH=str(db_path),
             DAYMOTE_OWNER_SECRET=secrets.token_urlsafe(32),
             DAYMOTE_SECURE_COOKIE="true",
+            DAYMOTE_ENABLE_CAPTURE_BRIDGE="false",
             DAYMOTE_WEB_ORIGIN="https://daymote-lan.invalid",
         )
         print(json.dumps({"id": device_id, "role": args.lan_provision, "expires_at": expires_at, "token": token}), flush=True)

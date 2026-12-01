@@ -33,7 +33,7 @@ async function startBackend(owner, db = primaryDb) {
   const proc = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', apiPort, '--no-access-log'], {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, DAYMOTE_WEB_ORIGIN: origin, DAYMOTE_SECURE_COOKIE: 'false', DAYMOTE_OWNER_SECRET: owner,
-      DAYMOTE_DB_PATH: db },
+      DAYMOTE_DB_PATH: db, DAYMOTE_ENABLE_CAPTURE_BRIDGE: 'true' },
   })
   const stopped = once(proc, 'exit')
   service = async () => { proc.kill(); await stopped }

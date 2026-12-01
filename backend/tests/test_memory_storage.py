@@ -13,7 +13,9 @@ from uuid import UUID, uuid4
 from pydantic import ValidationError
 
 from backend.backup import copy_database
+from backend.legacy_storage import CaptureBridgeStore
 from backend.memory import AssetManifest, MemoryCreate, RevisionWrite, iana_zone, journal_day_windows
+from backend.memory_schema import create_memory_schema
 from backend.memory_storage import MemoryStore, RevisionConflict
 from backend.storage import Storage
 
@@ -96,7 +98,7 @@ class MemoryStorageTest(unittest.TestCase):
         self.assertEqual((created["state"], created["version"]), ("ready", 0))
         self.assertNotIn("create_hash", created)
         edit = revision("manual", 0, text="Edited snapshot")
-        self.memories.write_revision(self.owner, item.id, edit)
+        accepted = self.memories.write_revision(self.owner, item.id, edit)
 
         reopened = Storage(self.storage.path)
         reopened.initialize()
@@ -107,7 +109,10 @@ class MemoryStorageTest(unittest.TestCase):
         })
         outcome, replay = store.create_memory(self.owner, normalized)
         self.assertEqual(outcome, "existing")
-        self.assertEqual(replay, {**created, "version": 1, "current_revision_id": str(edit.id)})
+        projection = {key: value for key, value in accepted.items() if key not in {"owner_id", "memory_id", "proposal_id"}}
+        self.assertEqual(replay, {
+            **created, "version": 1, "current_revision_id": str(edit.id), "current_revision": projection,
+        })
         for change in ({"original_text": "different"}, {"original_note": None}, {"capture_zone": None}):
             altered = memory(**{**item.model_dump(), **change})
             self.assertEqual(store.create_memory(self.owner, altered), ("memory_id_conflict", None))
@@ -182,7 +187,7 @@ class MemoryStorageTest(unittest.TestCase):
         self.assertEqual(self.memories.list_day(self.owner, journal_day).items, [])
         self.assertEqual(self.ready(item, audio), "ready")
         self.assertEqual(self.ready(item, audio), "ready")
-        ready = {**record, "state": "ready"}
+        ready = {**record, "state": "ready", "assets": [{**entry, "state": "ready"} for entry in record["assets"]]}
         self.assertEqual(self.memories.list_day(self.owner, journal_day).items, [ready])
         self.assertEqual(self.memories.create_memory(self.owner, item), ("existing", ready))
         self.assertEqual(self.memories.list_day(self.owner, date(1999, 1, 1)).items, [])
@@ -342,7 +347,7 @@ class MemoryStorageTest(unittest.TestCase):
                 self.memories.list_day(self.owner, journal_day, limit=limit)
         for invalid in (
             replace(first.next_cursor, owner_id=uuid4().hex),
-            replace(first.next_cursor, zone="UTC"), replace(first.next_cursor, day=date(2024, 6, 2)),
+            replace(first.next_cursor, zone="UTC"), replace(first.next_cursor, first_day=date(2024, 6, 2)),
             replace(first.next_cursor, captured_at="2024-05-31T20:00:00.000000Z"),
             replace(first.next_cursor, captured_at="2024-06-01Tab:cd:ef.000000Z"),
         ):
@@ -399,7 +404,7 @@ class MemoryStorageTest(unittest.TestCase):
         self.memories.write_revision(self.owner, item.id, revision("manual", 0, text="Revision"))
         with self.storage.connection() as db:
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
         for statement in (
             "UPDATE memories SET original_text = 'changed'",
             "UPDATE memory_assets SET display_filename = 'changed'",
@@ -409,7 +414,7 @@ class MemoryStorageTest(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError), self.storage.connection(write=True) as db:
                 db.execute(statement)
 
-    def test_v2_upgrade_preserves_auth_and_bridge_records_as_an_isolated_legacy_domain(self) -> None:
+    def test_v2_upgrade_preserves_auth_captures_receipts_and_tombstones_in_one_store(self) -> None:
         legacy = Storage(self.directory / "sp21.sqlite3")
         with closing(sqlite3.connect(legacy.path)) as db, db:
             db.executescript(SP21_SCHEMA)
@@ -417,12 +422,17 @@ class MemoryStorageTest(unittest.TestCase):
         item = memory()
         bridge = {
             "id": str(item.id), "raw_text": ORIGINAL, "text": "Reviewed bridge text",
-            "captured_at": item.capture_time()[0], "source": "web", "input_type": "text",
+            "captured_at": item.capture_time()[0], "received_at": "2024-06-01T03:00:00.000000Z",
+            "source": "web", "input_type": "text",
         }
         digest = sha256(b"bridge fingerprint").digest()
-        _, created = legacy.create_capture(self.owner, bridge, digest)
         removed = str(uuid4())
-        legacy.delete_capture(self.owner, removed)
+        with legacy.connection(write=True) as db:
+            db.execute("""
+                INSERT INTO captures (owner_id, id, raw_text, text, captured_at, received_at, source, input_type, create_hash)
+                VALUES (:owner_id, :id, :raw_text, :text, :captured_at, :received_at, :source, :input_type, :create_hash)
+                """, {**bridge, "owner_id": self.owner, "create_hash": digest})
+            db.execute("INSERT INTO deleted_captures VALUES (?, ?)", (self.owner, removed))
         legacy.put_session(b"session digest", 1000, 0, None)
         legacy.add_device(self.owner, "synthetic-device", "capture", b"device digest", 1000)
 
@@ -431,15 +441,45 @@ class MemoryStorageTest(unittest.TestCase):
         self.assertEqual(legacy.owner_id(), self.owner)
         self.assertEqual(legacy.session_owner(b"session digest", 0), self.owner)
         self.assertEqual(legacy.active_device(self.owner, "synthetic-device", 0)["token_hash"], b"device digest")
-        self.assertEqual(legacy.create_capture(self.owner, bridge, digest), ("existing", created))
-        self.assertEqual(legacy.create_capture(self.owner, {**bridge, "id": removed}, digest), ("capture_deleted", None))
+        adapter = CaptureBridgeStore(legacy)
+        self.assertEqual(adapter.create(self.owner, bridge, digest), ("existing", bridge))
+        self.assertEqual(adapter.create(self.owner, {**bridge, "id": removed}, digest), ("capture_deleted", None))
         store = MemoryStore(legacy)
-        self.assertEqual(store.list_day(self.owner, date(2024, 6, 1)).items, [])
-        self.assertEqual(store.create_memory(self.owner, item)[0], "created")
-        self.assertEqual(legacy.list_captures(self.owner), [created])
+        imported = store.list_day(self.owner, date(2024, 6, 1)).items[0]
+        self.assertEqual(imported["original_text"], ORIGINAL)
+        self.assertEqual(imported["received_at"], bridge["received_at"])
+        self.assertEqual(imported["current_revision"]["text"], bridge["text"])
+        self.assertEqual(store.create_memory(self.owner, memory(id=UUID(removed))), ("memory_deleted", None))
+        self.assertEqual(adapter.list(self.owner), [bridge])
+        with legacy.connection() as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_schema WHERE name IN ('captures', 'deleted_captures')").fetchall(), [])
+
+    def test_v3_upgrade_is_atomic_when_legacy_identity_collides(self) -> None:
+        legacy = Storage(self.directory / "sp22.sqlite3")
+        with legacy.connection(write=True) as db:
+            # executescript is only used for fixture creation outside the migration.
+            db.executescript(SP21_SCHEMA)
+        with legacy.connection(write=True) as db:
+            db.execute("INSERT INTO owner VALUES (1, ?, NULL)", (self.owner,))
+            create_memory_schema(db)
+            db.execute("PRAGMA user_version = 3")
+        memory_id = uuid4()
+        store = MemoryStore(legacy)
+        canonical = memory(id=memory_id)
+        self.assertEqual(store.create_memory(self.owner, canonical)[0], "created")
+        with legacy.connection(write=True) as db:
+            db.execute("INSERT INTO deleted_captures VALUES (?, ?)", (self.owner, str(memory_id)))
+        before = legacy.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "Legacy capture IDs conflict"):
+            legacy.initialize()
+        self.assertTrue(before == legacy.path.read_bytes())
+        with legacy.connection(write=True) as db:
+            db.execute("DELETE FROM deleted_captures")
+        legacy.initialize()
+        self.assertEqual(store.create_memory(self.owner, canonical)[0], "existing")
 
     def test_unknown_schema_and_invalid_ownership_are_left_intact(self) -> None:
-        for version in (0, 2, 4):
+        for version in (0, 2, 4, 5):
             legacy = Storage(self.directory / f"unknown-{version}.sqlite3")
             with closing(sqlite3.connect(legacy.path)) as db, db:
                 db.executescript(f"CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = {version};")

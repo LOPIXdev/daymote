@@ -25,6 +25,7 @@ from backend.storage import Storage
 
 ORIGIN = "http://127.0.0.1:18471"
 CAPTURES = "/api/v1/captures"
+MEMORIES = "/api/v1/memories"
 LOGIN = "/api/v1/auth/login"
 LOGOUT = "/api/v1/auth/logout"
 ENROLLMENT = "/api/v1/auth/device"
@@ -61,6 +62,7 @@ class ApiTest(unittest.TestCase):
             "DAYMOTE_DEVICE_TOKEN": self.legacy_device,
             "DAYMOTE_WEB_ORIGIN": ORIGIN,
             "DAYMOTE_SECURE_COOKIE": "false",
+            "DAYMOTE_ENABLE_CAPTURE_BRIDGE": "true",
         }))
         self.storage = Storage(self.db_path)
 
@@ -189,16 +191,16 @@ class ApiTest(unittest.TestCase):
 
     def test_https_default_and_session_expiry(self) -> None:
         origin = "https://daymote.example.test"
-        with patch.dict(os.environ, {"DAYMOTE_WEB_ORIGIN": origin}):
+        with patch.dict(os.environ, {"DAYMOTE_WEB_ORIGIN": origin, "DAYMOTE_ENABLE_CAPTURE_BRIDGE": "false"}):
             del os.environ["DAYMOTE_SECURE_COOKIE"]
             with TestClient(app, base_url=origin) as client:
                 with patch("backend.auth.time", return_value=100_000):
                     response = client.post(LOGIN, json={"credential": self.owner}, headers={"Origin": origin})
                     self.assertEqual(response.status_code, 200)
                     self.assertIn("; secure", response.headers["set-cookie"].lower())
-                    self.assertEqual(client.get(CAPTURES, headers=session_headers(response, origin)).status_code, 200)
+                    self.assertEqual(client.get(MEMORIES + "?day=2026-11-28", headers=session_headers(response, origin)).status_code, 200)
                 with patch("backend.auth.time", return_value=143_200):
-                    self.assertEqual(client.get(CAPTURES).status_code, 401)
+                    self.assertEqual(client.get(MEMORIES + "?day=2026-11-28").status_code, 401)
 
     def test_create_and_edit_preserve_raw_text_and_metadata(self) -> None:
         item = capture(raw_text=" \r\nİdea 🧠\t", text="Initial display")
@@ -263,10 +265,10 @@ class ApiTest(unittest.TestCase):
                 self.assertEqual(retry.status_code, 409)
                 self.assertEqual(retry.json(), {"detail": "capture_deleted"})
         with closing(sqlite3.connect(self.db_path)) as db:
-            self.assertCountEqual(db.execute("SELECT id FROM deleted_captures").fetchall(),
+            self.assertCountEqual(db.execute("SELECT id FROM deleted_memories").fetchall(),
                                   [(item["id"],), (early_delete["id"],)])
-            self.assertEqual(db.execute("SELECT id FROM captures").fetchall(), [(survivor["id"],)])
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(db.execute("SELECT id FROM memories").fetchall(), [(survivor["id"],)])
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (4,))
 
     def test_invalid_fields_and_oversized_requests(self) -> None:
         item = capture()
@@ -495,12 +497,15 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(owner, self.storage.owner_id())
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone(), (0,))
-            self.assertEqual(db.execute("SELECT owner_id, create_hash FROM captures").fetchone(), (owner, b"fixture-digest"))
+            self.assertEqual(db.execute("SELECT owner_id, create_hash FROM legacy_capture_replays").fetchone(),
+                             (owner, b"fixture-digest"))
         with TestClient(app) as client:
             response = self.login(client)
             self.assertEqual(response.json()["owner_id"], owner)
             record = client.get(CAPTURES, headers=session_headers(response)).json()[0]
             self.assertEqual((record["id"], record["raw_text"], record["text"]), (item["id"], item["raw_text"], "edited"))
+            current = client.get(f"{MEMORIES}/{item['id']}", headers=session_headers(response)).json()
+            self.assertEqual((current["original_text"], current["current_revision"]["text"]), (item["raw_text"], "edited"))
             self.assertEqual(client.post(CAPTURES, headers=self.device_headers, json=deleted).status_code, 409)
 
     def test_malformed_sp1_layout_fails_without_partial_migration(self) -> None:
@@ -520,7 +525,10 @@ class ApiTest(unittest.TestCase):
         with patch.dict(os.environ, {"DAYMOTE_JOURNAL_ZONE": "America/New_York"}), TestClient(app) as client:
             self.assertEqual(app.state.memories.journal_zone.key, "America/New_York")
             self.assertEqual(client.get("/health").status_code, 200)
-            self.assertEqual(client.get("/api/v1/memories").status_code, 404)
+            headers = session_headers(self.login(client))
+            queried = client.get(MEMORIES + "?day=2026-11-28", headers=headers)
+            self.assertEqual(queried.status_code, 200)
+            self.assertEqual(queried.json()["journal_zone"], "America/New_York")
 
     def test_lan_provisioning_requires_explicit_private_debug_and_uses_disposable_data(self) -> None:
         for args in (["--lan-debug", "192.168.56.7"],
@@ -549,8 +557,12 @@ class ApiTest(unittest.TestCase):
             self.assertTrue(0 < enrollment["expires_at"] - int(time()) <= 3600)
             credentials = bearer(enrollment["token"])
             with TestClient(app) as client:
-                self.assertEqual(client.post(CAPTURES, headers=credentials, json=capture()).status_code, 201)
-                self.assertEqual(client.get(CAPTURES, headers=credentials).status_code, 403)
+                self.assertEqual(client.post(MEMORIES, headers=credentials, json={
+                    "id": str(uuid4()), "capture_method": "text", "source": "wear",
+                    "captured_at": "2026-11-28T12:20:00Z", "original_text": "Synthetic LAN capture",
+                }).status_code, 201)
+                self.assertEqual(client.get(MEMORIES + "?day=2026-11-28", headers=credentials).status_code, 403)
+                self.assertEqual(client.get(CAPTURES, headers=credentials).status_code, 404)
                 self.assertEqual(self.login(client).status_code, 403)
 
         args = ["backend.run", "--lan-debug", "192.168.56.7", "--lan-provision", "capture"]
