@@ -404,7 +404,7 @@ class MemoryStorageTest(unittest.TestCase):
         self.memories.write_revision(self.owner, item.id, revision("manual", 0, text="Revision"))
         with self.storage.connection() as db:
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
         for statement in (
             "UPDATE memories SET original_text = 'changed'",
             "UPDATE memory_assets SET display_filename = 'changed'",
@@ -453,7 +453,7 @@ class MemoryStorageTest(unittest.TestCase):
                          ("memory_id_conflict", None))
         self.assertEqual(store.create_memory(self.owner, memory(id=UUID(removed))), ("memory_deleted", None))
         with legacy.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertEqual(db.execute(
                 "SELECT name FROM sqlite_schema WHERE name IN ('captures', 'deleted_captures', 'legacy_capture_replays')"
             ).fetchall(), [])
@@ -468,6 +468,8 @@ class MemoryStorageTest(unittest.TestCase):
         store.create_memory(owner, removed)
         store.delete_memory(owner, removed.id)
         with legacy.connection(write=True) as db:
+            # A real version 4 file has the bridge sidecar and no SP3.1 upload table.
+            db.execute("DROP TABLE asset_uploads")
             db.execute("""
                 CREATE TABLE legacy_capture_replays (
                     owner_id TEXT NOT NULL, id TEXT NOT NULL, create_hash BLOB NOT NULL,
@@ -484,12 +486,14 @@ class MemoryStorageTest(unittest.TestCase):
         self.assertEqual(store.create_memory(owner, kept, review=InitialReview(text="Reviewed")), ("existing", reviewed))
         self.assertEqual(store.create_memory(owner, removed), ("memory_deleted", None))
         with legacy.connection() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'legacy_capture_replays'").fetchone())
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'asset_uploads'").fetchone())
 
         incomplete = Storage(self.directory / "sp23-incomplete.sqlite3")
         incomplete.initialize()
         with incomplete.connection(write=True) as db:
+            db.execute("DROP TABLE asset_uploads")
             db.execute("PRAGMA user_version = 4")
         before = incomplete.path.read_bytes()
         with self.assertRaisesRegex(RuntimeError, "Incomplete"):
@@ -521,7 +525,7 @@ class MemoryStorageTest(unittest.TestCase):
         self.assertEqual(store.create_memory(self.owner, canonical)[0], "existing")
 
     def test_unknown_schema_and_invalid_ownership_are_left_intact(self) -> None:
-        for version in (0, 2, 4, 5, 6):
+        for version in (0, 2, 4, 5, 6, 7):
             legacy = Storage(self.directory / f"unknown-{version}.sqlite3")
             with closing(sqlite3.connect(legacy.path)) as db, db:
                 db.executescript(f"CREATE TABLE unrelated (id INTEGER); PRAGMA user_version = {version};")

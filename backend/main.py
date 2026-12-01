@@ -12,6 +12,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message, Receive, Scope, Send
 
 from backend.auth import API_PREFIX, Settings, login, logout, require_origin, verify_device
+from backend.media_policy import MediaPolicy, media_root_from_environment
+from backend.media_storage import MediaRoot, MediaStore
 from backend.memory import DEFAULT_JOURNAL_ZONE
 from backend.memory_api import require_empty_body, require_json, router as memories_router
 from backend.memory_storage import MemoryStore
@@ -31,8 +33,14 @@ async def lifespan(application: FastAPI):
     settings = Settings.from_environment()
     storage = Storage(settings.db_path)
     memories = MemoryStore(storage, os.environ.get("DAYMOTE_JOURNAL_ZONE", DEFAULT_JOURNAL_ZONE))
+    media_policy = MediaPolicy.from_environment()
+    media_root = media_root_from_environment(settings.db_path)
     storage.initialize()
     storage.activate_session_key(settings.session_key_id())
+    media = MediaStore(storage, MediaRoot(media_root, storage.owner_id()), media_policy)
+    # No request is in flight yet, so every staging attempt left by a previous process is interrupted.
+    media.reconcile()
+    application.state.media = media
     application.state.settings = settings
     application.state.storage = storage
     application.state.memories = memories

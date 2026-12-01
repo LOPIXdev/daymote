@@ -124,3 +124,29 @@ def create_memory_schema(db: sqlite3.Connection) -> None:
         CREATE TRIGGER memory_revision_immutable BEFORE UPDATE ON memory_revisions
         BEGIN SELECT RAISE(ABORT, 'Memory revision is immutable'); END
         """)
+
+
+UPLOAD_FAILURES = ("size_mismatch", "digest_mismatch", "type_mismatch", "too_large", "write_failed", "interrupted")
+
+
+def create_media_schema(db: sqlite3.Connection) -> None:
+    """Schema version 6 tracks one upload attempt per declared attachment. Readiness stays on memory_assets."""
+    failures = ", ".join(f"'{failure}'" for failure in UPLOAD_FAILURES)
+    db.execute(f"""
+        CREATE TABLE asset_uploads (
+            owner_id TEXT NOT NULL,
+            asset_id TEXT NOT NULL,
+            staging_key TEXT NOT NULL UNIQUE CHECK (length(staging_key) = 32 AND staging_key NOT GLOB '*[^0-9a-f]*'),
+            state TEXT NOT NULL CHECK (state IN ('staging', 'failed')),
+            started_at TEXT NOT NULL,
+            failure TEXT CHECK (failure IS NULL OR failure IN ({failures})),
+            PRIMARY KEY (owner_id, asset_id),
+            FOREIGN KEY (owner_id, asset_id) REFERENCES memory_assets(owner_id, id) ON DELETE CASCADE,
+            CHECK ((state = 'staging') = (failure IS NULL))
+        ) STRICT
+        """)
+    db.execute("""
+        CREATE TRIGGER asset_upload_requires_pending BEFORE INSERT ON asset_uploads
+        WHEN NOT EXISTS (SELECT 1 FROM memory_assets WHERE owner_id = NEW.owner_id AND id = NEW.asset_id AND state = 'pending')
+        BEGIN SELECT RAISE(ABORT, 'Only a pending attachment can receive an upload'); END
+        """)

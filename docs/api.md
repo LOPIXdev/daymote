@@ -56,7 +56,7 @@ Write a manual revision with a new UUID, the current `expected_version`, and at 
 
 The response has `id`, `kind`, `provenance`, `input_version`, nullable `source_revision_id`, `result_version`, UTC `created_at`, and nullable `text` and `note`. A duplicate revision ID or stale version returns `409 revision_conflict`. After a lost revision reply, read the revision by its UUID before deciding whether to retry. Use the item head and `source_revision_id` to follow accepted history. The HTTP write route accepts manual revisions only.
 
-An owner deletion records a tombstone even for an unseen ID and returns `204` on repeat. Reading the deleted item or its revisions returns a missing response. Delete requests require an empty body.
+An owner deletion records a tombstone even for an unseen ID and returns `204` on repeat. Since SP3.1 it also removes the memory's private original and staging files; any file that cannot be removed immediately is cleaned by the next startup reconciliation. Reading the deleted item or its revisions returns a missing response. Delete requests require an empty body.
 
 ## Error contract and bounds
 
@@ -75,7 +75,7 @@ Original and revision text fields are bounded to 40,000 characters each. Dictati
 
 ## SP3 media extension
 
-SP2.3 validates the typed `assets` manifest and rejects a valid attachment-bearing create with `422 media_upload_unavailable` before persistence. An empty media manifest fails validation. Clients treat that response as a terminal rejection and keep the local copy for explicit recovery. The SP3 extension enables the same `POST /api/v1/memories` DTO with a nonempty manifest. First declaration returns `201` and an identical pending replay returns `200`, with `id`, `captured_at`, `received_at`, `state: "pending"` and `assets` containing only the declared asset IDs and their states. The upload and finalization handlers then bind each asset to the authenticated owner, memory and authorized uploader. Pending memories stay outside ordinary reads. A ready acknowledgement requires durable promotion and integrity verification. SP3 also owns the recoverable file cleanup work coordinated with the metadata tombstone.
+SP2.3 validates the typed `assets` manifest and rejects a valid attachment-bearing create with `422 media_upload_unavailable` before persistence. An empty media manifest fails validation. Clients treat that response as a terminal rejection and keep the local copy for explicit recovery. The SP3 extension enables the same `POST /api/v1/memories` DTO with a nonempty manifest. First declaration returns `201` and an identical pending replay returns `200`, with `id`, `captured_at`, `received_at`, `state: "pending"` and `assets` containing only the declared asset IDs and their states. The upload and finalization handlers then bind each asset to the authenticated owner, memory and authorized uploader and store bytes through the SP3.1 service described in the [media contract](media-contract.md). They must call `MediaPolicy.check_manifest` before accepting a manifest. Pending memories stay outside ordinary reads. A ready acknowledgement requires durable promotion and integrity verification. SP3 also owns the recoverable file cleanup work coordinated with the metadata tombstone.
 
 ## Retired capture bridge
 

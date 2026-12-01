@@ -108,26 +108,8 @@ class MemoryStore:
         self, owner_id: str, memory_id: UUID, asset_id: UUID, *, verified_size: int, verified_sha256: str
     ) -> str:
         """Record verified promotion by a trusted storage caller and return the memory state."""
-        parent = (owner_id, str(memory_id))
-        identity = (*parent, str(asset_id))
         with self.storage.connection(write=True) as db:
-            declared = db.execute("""
-                SELECT size_bytes, sha256 FROM memory_assets WHERE owner_id = ? AND memory_id = ? AND id = ?
-                """, identity).fetchone()
-            if declared is None:
-                raise LookupError("Attachment does not exist.")
-            if (declared["size_bytes"], declared["sha256"]) != (verified_size, verified_sha256):
-                raise ValueError("Verified attachment integrity does not match the manifest.")
-            db.execute(
-                "UPDATE memory_assets SET state = 'ready' WHERE owner_id = ? AND memory_id = ? AND id = ?", identity
-            )
-            pending = db.execute("""
-                SELECT 1 FROM memory_assets WHERE owner_id = ? AND memory_id = ? AND state = 'pending' LIMIT 1
-                """, parent).fetchone()
-            if pending is not None:
-                return "pending"
-            db.execute("UPDATE memories SET state = 'ready' WHERE owner_id = ? AND id = ?", parent)
-            return "ready"
+            return mark_ready(db, (owner_id, str(memory_id), str(asset_id)), verified_size, verified_sha256)
 
     def delete_memory(self, owner_id: str, memory_id: UUID) -> None:
         with self.storage.connection(write=True) as db:
@@ -320,6 +302,26 @@ def revision_record(db: sqlite3.Connection, parent: tuple[str, str], revision_id
     return db.execute(
         "SELECT * FROM memory_revisions WHERE owner_id = ? AND memory_id = ? AND id = ?", (*parent, revision_id)
     ).fetchone()
+
+
+def mark_ready(db: sqlite3.Connection, identity: tuple[str, str, str], size: int, sha256_hex: str) -> str:
+    """Mark one verified attachment ready in the caller's transaction and promote the memory when complete."""
+    parent = identity[:2]
+    declared = db.execute(
+        "SELECT size_bytes, sha256 FROM memory_assets WHERE owner_id = ? AND memory_id = ? AND id = ?", identity,
+    ).fetchone()
+    if declared is None:
+        raise LookupError("Attachment does not exist.")
+    if (declared["size_bytes"], declared["sha256"]) != (size, sha256_hex):
+        raise ValueError("Verified attachment integrity does not match the manifest.")
+    db.execute("UPDATE memory_assets SET state = 'ready' WHERE owner_id = ? AND memory_id = ? AND id = ?", identity)
+    pending = db.execute(
+        "SELECT 1 FROM memory_assets WHERE owner_id = ? AND memory_id = ? AND state = 'pending' LIMIT 1", parent,
+    ).fetchone()
+    if pending is not None:
+        return "pending"
+    db.execute("UPDATE memories SET state = 'ready' WHERE owner_id = ? AND id = ?", parent)
+    return "ready"
 
 
 def delete_memory_rows(db: sqlite3.Connection, identity: tuple[str, str]) -> None:

@@ -26,12 +26,13 @@ npm.cmd --prefix web ci
 
 - `DAYMOTE_DB_PATH` defaults to `./data/daymote.sqlite3` relative to the API process. Use dedicated private storage for each Daymote environment. For isolated checks use a fresh temporary absolute path.
 - `DAYMOTE_JOURNAL_ZONE` defaults to `Europe/Istanbul`. Use a valid IANA zone name. Python uses `zoneinfo` with pinned `tzdata` as fallback on Windows. The SQLite migration and journal rules are in the [memory contract](memory-contract.md).
+- `DAYMOTE_MEDIA_ROOT` selects the private directory for original media. It defaults to a directory beside the database named after it, such as `./data/daymote-media`. Startup refuses public, source, linked, predecessor-named, shared or foreign roots. `DAYMOTE_MEDIA_QUOTA_BYTES` (default 2 GiB) and `DAYMOTE_MEDIA_STAGING_QUOTA_BYTES` (default 512 MiB) bound stored and in-progress bytes. Startup reconciles interrupted uploads. See the [media contract](media-contract.md).
 - `DAYMOTE_ENABLE_CAPTURE_BRIDGE` is retired in SP2.4 and ignored. The `/api/v1/captures` routes no longer exist.
 - `DAYMOTE_SECURE_COOKIE` defaults to `true` and requires an explicit HTTPS `DAYMOTE_WEB_ORIGIN`. For disposable loopback HTTP, set it to `false` and use the exact web address from the table. The development origin is the default in that mode. Set the exact preview origin for preview use.
 - From the repository root, start the configured API with `.\.venv\Scripts\python.exe -m backend.run`. Start Vite with `npm.cmd --prefix web run dev`. For the production build use `npm.cmd --prefix web run build`, followed by `npm.cmd --prefix web run preview`.
 - The explicit `backend.run --lan-debug <private-IPv4> --lan-provision <phone|capture>` mode listens on port `18470`, issues one disposable token and uses temporary SQLite. Only debug Android manifests allow cleartext. Release Android provisioning requires HTTPS. Normal API startup binds to loopback.
 
-For an authorized hosted installation, terminate TLS on the dedicated Daymote origin and serve only `web/dist`. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, and backups outside the web root. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
+For an authorized hosted installation, terminate TLS on the dedicated Daymote origin and serve only `web/dist`. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, the media root and backups outside the web root. Back up the database and its media root together; the SQLite-only backup tool does not copy originals until SP3.4. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
 
 ## Android builds
 
@@ -76,7 +77,7 @@ From the repository root, the generated APKs are `android/mobile/build/outputs/a
 
 | Surface | Daymote identifiers |
 | --- | --- |
-| Backend | `DAYMOTE_*`, `data/daymote.sqlite3`, `daymote_session`, `daymote-csrf-v1` |
+| Backend | `DAYMOTE_*`, `data/daymote.sqlite3`, `data/daymote-media` with its `.daymote-media` owner marker, `daymote_session`, `daymote-csrf-v1` |
 | Web | `daymote-web`, PWA ID `/daymote`, `daymote-shell-*`, `daymote.pending` (IndexedDB version 2 with `memories` and `quarantine` stores), `daymote.session`, `daymote.activeSession`, versioned origin and owner queue key |
 | Android | `dev.lopix.daymote.mobile`, `dev.lopix.daymote.wear`, `dev.lopix.daymote.core`, `dev.lopix.daymote.nativecapture` |
 | Native state | `daymote-outbox`, `daymote_outbox.db` (SQLite version 2 with `pending`, `acknowledgement` and `quarantine` tables), `daymote_connection`, per-app `daymote.*.connection` Keystore aliases, `daymote_capture` preferences, `daymote_thought` Wear input key, `DaymoteSync` debug tag |

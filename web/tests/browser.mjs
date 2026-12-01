@@ -420,10 +420,12 @@ try {
   assert.equal(phoneEdit.status, 201)
   const staleFromPhone = await send(phoneHeaders, 'POST', `/${phone.id}/revisions`, { id: randomUUID(), expected_version: 1, text: 'Stale phone edit' })
   assert.deepEqual([staleFromPhone.status, await staleFromPhone.json()], [409, { detail: 'revision_conflict' }])
+  // The conflict triggers a day refresh; listen before clicking so a fast reply cannot be missed.
+  const refreshed = page.waitForResponse(response => response.url().includes('/api/v1/memories?day=2026-01-01') && response.ok())
   await button('Save changes').click()
   await page.getByRole('alert').filter({ hasText: 'changed elsewhere' }).waitFor()
   assert.equal(await longEditor.inputValue(), longDisplay)
-  await page.waitForResponse(response => response.url().includes('/api/v1/memories?day=2026-01-01') && response.ok())
+  await refreshed
   await button('Save changes').click()
   const editedPhone = phoneRow
   await editedPhone.locator('.drop-text').filter({ hasText: 'Edited on the web' }).waitFor()
@@ -500,6 +502,8 @@ try {
   await service?.()
   for (const db of [primaryDb, otherDb]) {
     for (const suffix of ['', '-shm', '-wal', '-journal']) await rm(db + suffix, { force: true })
+    // The API keeps each database's private media root beside it (SP3.1).
+    await rm(db.replace(/\.sqlite3$/, '-media'), { recursive: true, force: true })
   }
   await rmdir(directory)
 }

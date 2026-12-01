@@ -215,5 +215,5 @@ def write_revision(request: Request, principal: Editor, memory_id: UUID, body: M
 @router.delete("/{memory_id}", status_code=204)
 async def delete_memory(request: Request, principal: Deleter, memory_id: UUID) -> Response:
     await require_empty_body(request)
-    await run_in_threadpool(request.app.state.memories.delete_memory, principal.owner_id, memory_id)
+    await run_in_threadpool(request.app.state.media.delete_memory, principal.owner_id, memory_id)
     return Response(status_code=204)
