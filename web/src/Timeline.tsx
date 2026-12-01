@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react'
 import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources, type MemoryRecord } from './memories'
-import { itemId, memoryOf, type TimelineItem } from './day'
+import { itemId, itemText, memoryOf, type TimelineItem } from './day'
 import { Icon } from './Icon'
+import { mediaStatusLabel } from './MediaDelivery'
 import { entryLink } from './navigation'
 import type { Quarantined, Queued } from './queue'
 
@@ -21,9 +22,10 @@ function Metadata({ item, zone, includeDay = false }: { item: TimelineItem, zone
     {hasCaptureTime ? <time dateTime={memory.captured_at}>{includeDay && `${dayLabel(journalDay(memory.captured_at, zone))} · `}
       {localTime(memory.captured_at, zone)}</time> : <span>Capture time unavailable</span>}
     <span>{sources[memory.source]} · {methods[memory.capture_method]}</span>
-    <span className={'status' + (item.kind === 'local' ? ' pending' : '')}>
-      <Icon name={item.kind === 'local' ? 'clock' : 'check'}/>
-      {item.kind === 'local' ? item.row.blocked ? 'Needs attention' : 'Pending' : 'Synced'}
+    <span className={'status' + (item.kind === 'synced' ? '' : ' pending')}>
+      <Icon name={item.kind === 'synced' ? 'check' : 'clock'}/>
+      {item.kind === 'media' ? mediaStatusLabel(item.job) : item.kind === 'local' ? item.row.blocked ? 'Needs attention' : 'Pending'
+        : item.record.assets.length ? 'In journal' : 'Synced'}
     </span>
   </div>
 }
@@ -41,11 +43,13 @@ function MediaMetadata({ record, detail }: { record: MemoryRecord, detail: boole
 // The journal currently renders Original only. Refined will use its own content renderer.
 function Original({ item, detail = false }: { item: TimelineItem, detail?: boolean }) {
   const memory = memoryOf(item)
-  const text = originalOf(memory)
+  const text = itemText(item)
   return <>
     {text && <p className="original">{text}</p>}
     {memory.original_note && <div className="original-note"><strong>Note</strong><p className="original">{memory.original_note}</p></div>}
     {item.kind === 'synced' && <MediaMetadata record={item.record} detail={detail}/>}
+    {item.kind === 'media' && <ul className="media-list" aria-label="Saved attachments">{item.job.memory.assets.map(asset =>
+      <li key={asset.id}><strong>{assetLabels[asset.kind]}</strong><span>{asset.display_filename}</span></li>)}</ul>}
   </>
 }
 
@@ -64,7 +68,7 @@ export function EntryDetail({ item, zone, canDelete, remove, onError }: {
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const deleting = useRef(false)
-  const text = originalOf(memoryOf(item))
+  const text = itemText(item)
   async function confirmDelete() {
     if (!canDelete || deleting.current) return
     deleting.current = true
@@ -87,7 +91,7 @@ export function EntryDetail({ item, zone, canDelete, remove, onError }: {
     <Original item={item} detail/>
     <div className="entry-actions">
       {text && <CopyText text={text} label="Copy original"/>}
-      {item.kind === 'local' ? <a className="control" href="#settings">Manage delivery</a> : confirm ? <>
+      {item.kind !== 'synced' ? <a className="control" href="#settings">Manage delivery</a> : confirm ? <>
         <strong>Delete this journal entry and its originals?</strong>
         <button className="danger" disabled={!canDelete || busy} onClick={confirmDelete}>Delete permanently</button>
         <button disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>

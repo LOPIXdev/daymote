@@ -196,7 +196,8 @@ export async function verifyMedia(context, origin, credential) {
         }
         try {
           await mediaTest.transport.stage({ id: crypto.randomUUID(), captured_at: at, capture_method: 'media_import' }, [
-            { id: crypto.randomUUID(), kind: 'image', filename: 'fixture.png', mime: 'image/png', blob: new Blob([new Uint8Array(16)]) },
+            { id: crypto.randomUUID(), kind: 'image', filename: 'fixture.png', mime: 'image/png',
+              blob: new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), new Uint8Array(8)]) },
           ])
           return 'accepted'
         } catch (error) { return error.name }
@@ -209,7 +210,7 @@ export async function verifyMedia(context, origin, credential) {
     const queue = []
     for (let index = 0; index < 16; index++) queue.push(await stage(1, 32))
     await assert.rejects(stage(1, 32), /queue is full/)
-    await assert.rejects(stage(1, 15 * 1024 * 1024 + 1), /format or size/)
+    await assert.rejects(stage(1, 15 * 1024 * 1024 + 1), /15 MiB/)
     for (const job of queue) await discard(job.id)
     assert.equal((await rows()).jobs.length, 0)
     console.log('PASS media queue size/count bounds, injected storage denial and quota rollback, and explicit local discard.')

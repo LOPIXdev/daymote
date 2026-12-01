@@ -2,17 +2,16 @@ import { useRef, useState, type FormEvent } from 'react'
 import { beginDraft, textMemory, validText, type Draft, type MemoryCreate } from './memories'
 import { Icon } from './Icon'
 
-export type Scratch = { draft?: Draft, text: string, note: string }
-
-export function Composer({ save, scratch, delivery }: {
-  save: (memory: MemoryCreate) => Promise<void>, scratch: Scratch, delivery: (id: string) => string
+export function Composer({ visible, save, delivery, dictation = false }: {
+  visible: boolean, save: (memory: MemoryCreate) => Promise<void>, delivery: (id: string) => string, dictation?: boolean
 }) {
-  const [text, setText] = useState(scratch.text)
-  const [note, setNote] = useState(scratch.note)
+  const [text, setText] = useState('')
+  const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState('')
   const [error, setError] = useState('')
   const editor = useRef<HTMLTextAreaElement>(null)
+  const draft = useRef<Draft | undefined>(undefined)
   const submitting = useRef(false)
   const composing = useRef(false)
   const valid = validText(text) && (note === '' || validText(note))
@@ -25,13 +24,14 @@ export function Composer({ save, scratch, delivery }: {
     setBusy(true)
     setError('')
     try {
-      const memory = textMemory(scratch.draft ?? beginDraft(), text, note)
+      const identity = draft.current ?? beginDraft()
+      const memory: MemoryCreate = dictation
+        ? { ...identity, source: 'web', capture_method: 'dictation', transcript_segments: [text], ...(note ? { original_note: note } : {}) }
+        : textMemory(identity, text, note)
       await save(memory)
       setText('')
       setNote('')
-      scratch.draft = undefined
-      scratch.text = ''
-      scratch.note = ''
+      draft.current = undefined
       setSent(memory.id)
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save on this device. Your draft is still here.') }
     finally {
@@ -39,6 +39,10 @@ export function Composer({ save, scratch, delivery }: {
       setBusy(false)
       editor.current?.focus()
     }
+  }
+  if (!visible) {
+    composing.current = false
+    return null
   }
   return <form className="panel composer" onSubmit={submit} onCompositionStart={() => { composing.current = true }}
     onCompositionEnd={() => { composing.current = false }} onKeyDown={e => {
@@ -48,17 +52,17 @@ export function Composer({ save, scratch, delivery }: {
         e.currentTarget.requestSubmit()
       }
     }}>
-    <label htmlFor="thought"><Icon name="capture"/>Your thought</label>
-    <textarea id="thought" ref={editor} value={text} readOnly={busy} placeholder="What’s on your mind?" onChange={e => {
-      if (!scratch.draft && e.target.value) scratch.draft = beginDraft()
-      if (!e.target.value) scratch.draft = undefined
-      scratch.text = e.target.value
+    <label htmlFor="thought"><Icon name="capture"/>{dictation ? 'Transcript' : 'Your thought'}</label>
+    {dictation && <p id="dictation-help">Focus the transcript and use your device keyboard’s dictation if available. You can also type. Availability and offline support depend on your device.</p>}
+    <textarea id="thought" ref={editor} value={text} readOnly={busy} aria-describedby={dictation ? 'dictation-help' : undefined}
+      placeholder={dictation ? 'Dictate or type here' : 'What’s on your mind?'} onChange={e => {
+      if (!draft.current && e.target.value) draft.current = beginDraft()
+      if (!e.target.value) draft.current = undefined
       setText(e.target.value)
       setSent('')
     }}/>
     <details open={note ? true : undefined} className="capture-note"><summary>Optional note</summary>
       <label htmlFor="capture-note">Note</label><textarea id="capture-note" value={note} readOnly={busy} onChange={e => {
-        scratch.note = e.target.value
         setNote(e.target.value)
         setSent('')
       }}/>

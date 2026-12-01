@@ -1,17 +1,8 @@
 import { ApiError, request } from './api.ts'
 import { instant, UUID, type Draft } from './memories.ts'
+import { inspectMedia, LocalMediaError, mediaLimits, safeFilename, type MediaKind } from './mediaFormats.ts'
 
-const MiB = 1024 * 1024
-export const mediaLimits = {
-  bytes: { image: 15 * MiB, audio: 25 * MiB, video: 80 * MiB },
-  perMemory: 160 * MiB, localBytes: 320 * MiB, localJobs: 16, perMemoryCount: 8,
-}
-const types = {
-  image: ['image/jpeg', 'image/png', 'image/webp'],
-  audio: ['audio/aac', 'audio/mp4', 'audio/mpeg', 'audio/ogg', 'audio/wav', 'audio/webm'],
-  video: ['video/mp4', 'video/webm'],
-}
-export type MediaKind = keyof typeof types
+export { LocalMediaError, mediaLimits, type MediaKind } from './mediaFormats.ts'
 export type MediaInput = { id: string, kind: MediaKind, filename: string, mime: string, blob: Blob }
 export type MediaDraft = Draft & {
   capture_method: 'media_import' | 'audio_recording'
@@ -28,8 +19,8 @@ export type MediaProgress = { id: string, state: AssetState, total: number, sent
 export type MediaStatus = {
   id: string, capturedAt: string, state: MediaState, assets: MediaProgress[], reason?: string,
 }
+export type MediaJobStatus = MediaStatus & { memory: MediaMemory }
 export class MediaProtocolError extends Error {}
-export class LocalMediaError extends Error {}
 
 export async function manifest(draft: MediaDraft, inputs: readonly MediaInput[]): Promise<MediaMemory> {
   const ids = inputs.map(input => input.id)
@@ -44,10 +35,8 @@ export async function manifest(draft: MediaDraft, inputs: readonly MediaInput[])
   }
   const assets: Asset[] = []
   for (const input of inputs) {
-    if (!types[input.kind]?.includes(input.mime) || input.blob.size < 1 || input.blob.size > mediaLimits.bytes[input.kind]
-      || !input.filename.trim() || ['.', '..'].includes(input.filename) || Array.from(input.filename).length > 255
-      || /[/\\:\p{C}]/u.test(input.filename)) {
-      throw new LocalMediaError('Unsupported attachment name, format or size.')
+    if (!safeFilename(input.filename) || (await inspectMedia(input.kind, input.blob, input.mime)).mime !== input.mime) {
+      throw new LocalMediaError('Unsupported attachment name or format.')
     }
     // SubtleCrypto requires a contiguous buffer. Hash one bounded file at a time.
     const digest = await crypto.subtle.digest('SHA-256', await input.blob.arrayBuffer())

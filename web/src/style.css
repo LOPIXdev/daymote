@@ -146,3 +146,17 @@ summary { width: fit-content; padding-block: 11px; color: var(--muted); min-heig
 .pending { color: #614719; background: #f8ebc8; }
 
 .copy-action { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+
+.capture-methods { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; padding: 0; border: 0; min-width: 0; }
+.capture-methods legend { padding: 0 0 8px; font-size: .875rem; font-weight: 650; }
+.capture-methods [aria-pressed=true] { color: var(--forest); background: var(--sage); border-color: #9da993; }
+.capture-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.file-picker { position: relative; cursor: pointer; }
+.file-picker:focus-within { outline: 3px solid var(--focus); outline-offset: 3px; }
+.file-picker:has(input:disabled) { cursor: default; opacity: .6; }
+.file-picker input { position: absolute; inset: 0; height: 100%; margin: 0; padding: 0; opacity: 0; cursor: inherit; }
+.media-composer .capture-preview { display: block; max-width: 100%; max-height: min(42vh, 360px); margin: 12px 0; }
+.media-composer textarea { min-height: 72px; padding: 8px; border: 1px solid #a6b09f; font: inherit; }
+.attachment-name { overflow-wrap: anywhere; }
+.upload-progress { flex-basis: 100%; display: grid; gap: 4px; }
+.upload-progress progress { width: min(100%, 320px); }

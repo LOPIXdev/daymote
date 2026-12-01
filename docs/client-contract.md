@@ -8,7 +8,7 @@ A draft receives its UUID and capture instant at the first keystroke or the firs
 
 | Client | Text capture | Dictation |
 | --- | --- | --- |
-| Web (`web/src/memories.ts` `textMemory`) | `capture_method: "text"`, `source: "web"`, `original_text` | Not offered |
+| Web (`Composer`) | `capture_method: "text"`, `source: "web"`, `original_text` | `dictation`, `web`, one exact accepted transcript segment entered via the device keyboard or typed as a fallback |
 | Android phone (`CaptureEditor.payload`) | `text`, `android`, `original_text` | `dictation`, `android`, `transcript_segments` with every accepted recognition round in order |
 | Wear (`WatchReview.payload`) | `text`, `wear`, `original_text` | `dictation`, `wear`, `transcript_segments` with the single accepted result |
 
@@ -76,6 +76,16 @@ The workspace retains one last-loaded day and one last-loaded detail in memory f
 Quick Capture accepts exact typed text and an optional exact original note, each limited to 10,000 code points. Send writes to IndexedDB before clearing the editor and displays Pending while the item is queued. Ctrl+Enter or Command+Enter works from the capture text fields outside IME composition. Unsaved drafts live in the active workspace session. The Original renderer displays preserved text, transcript and note. Copy original and Copy day keep exact source text, with a blank line between entries when copying a day. Attachments render authorized metadata with preview or playback marked for SP5.3 and no asset-content request.
 
 Settings exposes retry and confirmed discard for scoped local copies. Discard waits for the current local delivery check to finish. Server deletion requires a separate confirmation in an authorized entry detail. Sign-out clears the archive, details and unsent drafts immediately and requests server revocation. If offline, the tab reports that server sign-out could not be confirmed. Session expiry or replacement clears the same in-memory state. Durable work stays under its original owner and origin.
+
+### Universal web capture (SP5.2)
+
+Capture offers Text, Dictation and Media. Dictation uses the browser text field as the input target for device keyboard dictation and offers typing in the same field. Accepting the draft sends one exact transcript segment. Daymote makes no Web Speech or transcription-provider calls. Keyboard dictation and its offline availability depend on the device.
+
+Media accepts one photo, audio or video with an optional exact original note. Photo and video have separate camera-hint and ordinary file inputs. The browser decides whether a camera hint opens a camera or a picker. File capture time is stamped on selection and recording time on recorder start. Validation checks the first 64 bytes against the declared container allowlist and the existing 15, 25 and 80 MiB kind limits. A blank or generic MIME can be inferred from the bounded signature. Container validation does not establish codec playback or distinguish every audio and video track combination. The local preview uses an object URL which is released on leaving review, navigation or session lock. Preview failure leaves the original eligible for Send.
+
+Direct audio recording requires a secure context, `getUserMedia`, `MediaRecorder` and an allowed supported audio MIME. The application opens the microphone only in response to Record audio. It stops at five minutes or once collected chunks reach 20 MiB, and rejects a recording if a trailing chunk would exceed the 25 MiB hard limit. Stop retains a valid review. Cancel or a recorder error releases tracks and discards the unfinished recording. Leaving Capture or visibility loss stops an active recording and retains a valid review when the browser can finish it. Selected files and reviews live in the active workspace's memory until Send completes.
+
+Send atomically stages the immutable original Blob and manifest under the existing owner and origin scope. A failed stage retains the draft, note and original for retry. The media delivery panel displays actual uploaded bytes when the browser reports them and uses indeterminate progress otherwise. A matching queued job takes precedence over an already visible server record until validated finalization. The panel shows Synced only for a stored verified receipt. Explicit local discard leaves any server copy intact. Delivery resumes while the app is open and in the foreground. Browser quotas and eviction affect local pending originals.
 
 ## Legacy queue migration
 

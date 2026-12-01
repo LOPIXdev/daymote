@@ -1,4 +1,4 @@
-import { LocalMediaError, manifest, mediaFailure, mediaHttp, type MediaDraft, type MediaInput, type MediaStatus } from './mediaProtocol.ts'
+import { LocalMediaError, manifest, mediaFailure, mediaHttp, type MediaDraft, type MediaInput, type MediaJobStatus, type MediaStatus } from './mediaProtocol.ts'
 import { mediaStore, type MediaJob } from './mediaStore.ts'
 import { readSession, type Session } from './session.ts'
 
@@ -40,14 +40,14 @@ export class MediaTransfer {
     const { jobs, lastSynced } = await mediaStore.list(this.session.owner)
     this.checkScope()
     const progress = this.progress
-    return { jobs: jobs.map(({ status }) => {
+    return { jobs: jobs.map(({ status, memory }): MediaJobStatus => {
       if (!this.current || this.current.id !== status.id) {
         // An interrupted process can leave a persisted uploading state.
-        if (status.state !== 'uploading') return status
-        return { ...status, state: 'pending' as const, assets: status.assets.map(asset => asset.state === 'uploading'
+        if (status.state !== 'uploading') return { ...status, memory }
+        return { ...status, memory, state: 'pending', assets: status.assets.map(asset => asset.state === 'uploading'
           ? { ...asset, state: 'pending' as const, sent: 0 } : asset) }
       }
-      return { ...status, assets: status.assets.map(asset => progress?.memory === status.id && progress.asset === asset.id
+      return { ...status, memory, assets: status.assets.map(asset => progress?.memory === status.id && progress.asset === asset.id
         && asset.state === 'uploading' ? { ...asset, sent: progress.sent } : asset) }
     }), lastSynced }
   }

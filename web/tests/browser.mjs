@@ -3,15 +3,16 @@ import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { mediaHarness, verifyMedia } from './media-browser.mjs'
+import { verifyCapture } from './capture-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -28,7 +29,7 @@ const zone = 'America/New_York'
 const today = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 const screenshots = join(root, 'web', 'build', 'sp5.1')
 const endpoint = `${origin}/api/v1/memories`
-let server, service, context
+let server, service, context, testFailure
 
 async function issueDevice(role) {
   const { stdout } = await promisify(execFile)(python, ['-m', 'backend.admin', '--db', primaryDb, 'issue-device', role],
@@ -695,14 +696,23 @@ try {
   assert.deepEqual(errors, [])
   console.log('PASS configured journal zone, midnight rollover, pre-midnight capture with late acknowledgement, scoped day queries and no uncaught page errors.')
 
+  await verifyCapture(context, origin, rotated)
   await verifyMedia(context, origin, rotated)
+} catch (error) {
+  testFailure = error
+  throw error
 } finally {
-  await context?.close()
-  await server?.close()
-  await service?.()
-  for (const db of [primaryDb, otherDb]) {
-    for (const suffix of ['', '-shm', '-wal', '-journal', '.daymote-lock']) await rm(db + suffix, { force: true })
-    await rm(db.replace(/\.sqlite3$/, '-media'), { recursive: true, force: true })
+  try {
+    await context?.close()
+    await server?.close()
+    await service?.()
+    const target = resolve(directory)
+    if (dirname(target) !== resolve(tmpdir()) || !basename(target).startsWith('daymote-browser-')) {
+      throw new Error('Refusing to remove a directory outside the disposable browser fixture')
+    }
+    await rm(target, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
+  } catch (error) {
+    if (!testFailure) throw error
+    console.error('Could not fully clean up the disposable browser fixture:', error.code ?? error.name)
   }
-  await rmdir(directory)
 }

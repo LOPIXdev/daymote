@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorMessage, requiresLogin } from './api'
-import { Composer, type Scratch } from './Composer'
-import { dayItems, itemText, itemTime, type TimelineItem } from './day'
-import { MediaTransfer } from './mediaTransfer'
+import { Capture } from './Capture'
+import { dayItems, itemText, itemTime, matchesQueuedMedia, type TimelineItem } from './day'
+import { MediaDelivery } from './MediaDelivery'
 import { dayLabel, journalDay, matchesOriginal, shiftDay, type MemoryRecord } from './memories'
 import { archiveLink, calendarDay, type Route } from './navigation'
 import { deleteMemory } from './records'
 import { readSession, type Session } from './session'
 import { CopyText, EntryDetail, JournalCards, LocalEntry, QuarantineEntry } from './Timeline'
 import { useJournal } from './useJournal'
+import { useMediaDelivery } from './useMediaDelivery'
 import { useQueue } from './useQueue'
 
 type Props = { route: Route, session: Session, online: boolean, expire: () => void, signOut: () => void, shellMessage: string }
@@ -18,7 +19,6 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   const [deliveryError, setDeliveryError] = useState('')
   const [entryError, setEntryError] = useState('')
   const [confirmSignOut, setConfirmSignOut] = useState(false)
-  const scratch = useRef<Scratch>({ text: '', note: '' })
   const heading = useRef<HTMLHeadingElement>(null)
   const active = useCallback(() => readSession()?.generation === session.generation, [session])
   const journal = useJournal(route, session, online, active, expire)
@@ -33,13 +33,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   }, [journal.acknowledge])
   const { pending, quarantined, ready, syncing, retry, accept, discard, forget } = useQueue(session, acknowledge, fail)
   const refresh = journal.refresh
-  const media = useRef<MediaTransfer | null>(null)
-  useEffect(() => {
-    const transfer = new MediaTransfer(session, fail, refresh)
-    media.current = transfer
-    const stop = transfer.start()
-    return () => { media.current = null; stop() }
-  }, [fail, refresh, session])
+  const media = useMediaDelivery(session, fail, refresh)
 
   const entryId = route.kind === 'entry' ? route.id : undefined
   useEffect(() => {
@@ -50,18 +44,20 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   }, [route.kind, entryId])
 
   const { day, today, zone, records, entry, status } = journal
-  const items = day ? dayItems(records ?? [], pending, day, zone) : []
+  const items = day ? dayItems(records ?? [], pending, day, zone, media.jobs) : []
   const dayText = items.map(itemText).filter(Boolean).join('\n\n')
   const localDetail = entryId ? pending.find(row => row.memory.id === entryId) : undefined
+  const queuedMedia = entryId ? media.jobs.find(job => job.id === entryId) : undefined
   const detail: TimelineItem | undefined = localDetail && (!entry || (!localDetail.blocked && matchesOriginal(entry, localDetail.memory)))
-    ? { kind: 'local', row: localDetail } : entry ? { kind: 'synced', record: entry } : undefined
+    ? { kind: 'local', row: localDetail } : queuedMedia && (!entry || matchesQueuedMedia(entry, queuedMedia))
+      ? { kind: 'media', job: queuedMedia } : entry ? { kind: 'synced', record: entry } : undefined
   const detailTime = detail ? itemTime(detail) : ''
   const detailDay = Number.isFinite(Date.parse(detailTime)) ? journalDay(detailTime, zone) : today
 
   function retryAll() {
     setDeliveryError('')
     void retry()
-    void media.current?.retry().catch(fail)
+    if (media.jobs.length) void media.transfer.retry().catch(fail)
     refresh()
   }
 
@@ -81,17 +77,18 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
 
   return <>
     <h1 ref={heading} tabIndex={-1}>{titles[route.kind]}</h1>
-    {(pending.length > 0 || quarantined.length > 0 || deliveryError) && <div className="sync-note">
+    {(pending.length > 0 || quarantined.length > 0 || media.jobs.length > 0 || deliveryError) && <div className="sync-note">
       <div>
         {pending.length > 0 && <p role="status">{pending.length} {pending.length === 1 ? 'entry' : 'entries'} saved on this device
           {pending.some(row => row.blocked) ? ' · Needs attention' : ' · Pending'}</p>}
         {quarantined.length > 0 && <p role="status">Unreadable copies from an earlier version are kept on this device.</p>}
+        {media.jobs.length > 0 && <p role="status">{media.jobs.length} {media.jobs.length === 1 ? 'media entry queued' : 'media entries queued'} on this device</p>}
         {deliveryError && <p role="alert">{deliveryError}</p>}
       </div>
       {route.kind !== 'settings' && <a className="control" href="#settings">Manage delivery</a>}
     </div>}
 
-    {route.kind === 'capture' && <Composer save={accept} scratch={scratch.current} delivery={delivery}/>}
+    <Capture visible={route.kind === 'capture'} save={accept} delivery={delivery} transfer={media.transfer} active={active}/>
 
     {day && <section aria-labelledby="journal-date">
       <div className="section-head">
@@ -112,7 +109,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       {!online && <p role="status">{records ? 'Offline. Showing the last loaded copy of this day.' : 'Offline. Only entries pending on this device are available for this day.'}</p>}
       {online && status === 'loading' && <p role="status">Loading this day…</p>}
       {online && status === 'error' && <p role="alert">Could not load this day.{records ? ' Showing the last loaded copy.' : ' Select Refresh to try again.'}</p>}
-      {online && status === 'ready' && records && !items.length && ready && <div className="panel empty">
+      {online && status === 'ready' && records && !items.length && ready && media.ready && <div className="panel empty">
         <h3>Nothing captured on this day</h3>
       </div>}
       {items.length > 0 && <>
@@ -146,6 +143,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
         {pending.map(row => <LocalEntry key={row.memory.id} row={row} zone={zone} syncing={syncing} discard={discard} onError={fail}/>)}
         {quarantined.map(item => <QuarantineEntry key={String(item.key)} item={item} forget={forget} onError={fail}/>)}
       </section>
+      <MediaDelivery jobs={media.jobs} lastSynced={media.lastSynced} ready={media.ready} online={online} zone={zone} transfer={media.transfer}/>
       <section className="panel settings-panel" aria-labelledby="session"><h2 id="session">Owner session</h2>
         {confirmSignOut ? <div className="entry-actions">
           <p>Sign out of this workspace? Pending entries stay on this device. Unsent drafts are cleared.</p>
