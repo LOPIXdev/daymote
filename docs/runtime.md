@@ -27,7 +27,6 @@ npm.cmd --prefix web ci
 - `DAYMOTE_DB_PATH` defaults to `./data/daymote.sqlite3` relative to the API process. Use dedicated private storage for each Daymote environment. For isolated checks use a fresh temporary absolute path.
 - `DAYMOTE_SECURE_COOKIE` defaults to `true` and requires an explicit HTTPS `DAYMOTE_WEB_ORIGIN`. For disposable loopback HTTP, set it to `false` and use the exact web address from the table. The development origin is the default in that mode. Set the exact preview origin for preview use.
 - From the repository root, start the configured API with `.\.venv\Scripts\python.exe -m backend.run`. Start Vite with `npm.cmd --prefix web run dev`. For the production build use `npm.cmd --prefix web run build`, followed by `npm.cmd --prefix web run preview`.
-- Automated backend checks use `.\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v`. `npm.cmd --prefix web test` runs web unit tests. After building, `npm.cmd --prefix web run test:browser` starts its own loopback API and uses generated credentials, temporary SQLite, and a disposable Chromium profile.
 - The explicit `backend.run --lan-debug <private-IPv4>` mode listens on port `18470`, requires a fresh `DAYMOTE_LAN_DEVICE_TOKEN`, and uses disposable SQLite. Only debug Android manifests allow cleartext. Release Android provisioning requires HTTPS. Normal API startup binds to loopback.
 
 For an authorized hosted installation, terminate TLS on the dedicated Daymote origin and serve only `web/dist`. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, and backups outside the web root. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
@@ -35,6 +34,35 @@ For an authorized hosted installation, terminate TLS on the dedicated Daymote or
 ## Android builds
 
 Point `JAVA_HOME` at a JDK 17 installation and `ANDROID_HOME` at the SDK with platform 35. From `android/`, use `./gradlew.bat :mobile:assembleDebug :wear:assembleDebug` on Windows. The modules produce independent debug packages under their respective `build/outputs/apk/debug/` directories. Both clients start without a configured API destination. Connection provisioning uses the authorized Daymote HTTPS API URL ending in `/api/v1` and its device token.
+
+## Baseline verification
+
+SP1.3 verified these installed or resolved versions against `backend/requirements.txt`, `web/package-lock.json`, the Gradle wrapper and the Android version catalog.
+
+| Layer | Verified versions |
+| --- | --- |
+| Backend | Python 3.12.10, SQLite 3.49.1, FastAPI 0.165.0, Uvicorn 0.54.0, HTTPX2 2.16.2 |
+| Web | Node 26.13.1, npm 11.20.0, React and React DOM 19.3.1, Vite 8.4.0, TypeScript 5.9.3, Playwright Core 1.62.1, Chrome 158.0.8127.89 |
+| Android | Microsoft OpenJDK 17.0.21.1+2, Gradle 8.13, Android Gradle Plugin 8.13.2, project Kotlin plugin 2.2.21, SDK platform and Build Tools 35 / 35.0.0. APK metadata confirmed minSdk 31 and targetSdk 35. |
+
+Run the backend and web checks from the repository root. The browser suite requires both browser-test loopback ports to be free and the production build to exist. It starts and shuts down its own API and preview, using a temporary SQLite database, generated credentials and a headless Chromium profile.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
+npm.cmd --prefix web test
+npm.cmd --prefix web run build
+npm.cmd --prefix web run test:browser
+```
+
+Run the Android commands from `android/` with the SDK and pinned Gradle distribution available. Use a private Android user directory when generating debug signing material for a disposable run. Add `--offline` when the pinned artifacts are already cached.
+
+```powershell
+.\gradlew.bat :core:test --rerun :native:testDebugUnitTest --rerun :mobile:testDebugUnitTest --rerun :wear:testDebugUnitTest --rerun
+.\gradlew.bat :mobile:assembleDebug :wear:assembleDebug :mobile:processReleaseMainManifest :wear:processReleaseMainManifest
+.\gradlew.bat :native:assembleDebugAndroidTest
+```
+
+From the repository root, the generated APKs are `android/mobile/build/outputs/apk/debug/mobile-debug.apk`, `android/wear/build/outputs/apk/debug/wear-debug.apk` and `android/native/build/outputs/apk/androidTest/debug/native-debug-androidTest.apk`. SP1.3 verified both app APKs with Build Tools 35.0.0 `apksigner verify` and `aapt2 dump badging`. The debug builds packaged `libandroidx.graphics.path.so` unstripped. Connected instrumentation is limited to a verified disposable emulator with explicit ADB targeting. See the [SP1 handoff](handoffs/SP1_HANDOFF.md) for test evidence and remaining QA.
 
 ## Identity and storage boundaries
 
