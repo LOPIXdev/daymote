@@ -1,4 +1,5 @@
-import { chronological, instant, journalDay, matchesOriginal, originalOf, type MemoryRecord } from './memories.ts'
+import { chronological, currentNote, instant, journalDay, matchesOriginal, originalOf, type MemoryRecord } from './memories.ts'
+import type { JournalView } from './navigation.ts'
 import type { MediaJobStatus } from './mediaProtocol.ts'
 import type { Queued } from './queue.ts'
 
@@ -7,7 +8,12 @@ export type TimelineItem = { kind: 'synced', record: MemoryRecord } | { kind: 'l
 export const memoryOf = (item: TimelineItem) => item.kind === 'synced' ? item.record : item.kind === 'media' ? item.job.memory : item.row.memory
 export const itemId = (item: TimelineItem) => memoryOf(item).id
 export const itemTime = (item: TimelineItem) => memoryOf(item).captured_at
-export const itemText = (item: TimelineItem) => item.kind === 'media' ? '' : originalOf(item.kind === 'synced' ? item.record : item.row.memory)
+export function journalContent(item: TimelineItem, view: JournalView) {
+  const revision = item.kind === 'synced' && view === 'refined' ? item.record.current_revision : null
+  const original = item.kind === 'media' ? '' : originalOf(item.kind === 'synced' ? item.record : item.row.memory)
+  const note = item.kind === 'synced' && view === 'refined' ? currentNote(item.record) : memoryOf(item).original_note
+  return { text: revision?.text ?? original, note: note ?? null, revision }
+}
 
 export function matchesQueuedMedia(record: MemoryRecord, job: MediaJobStatus) {
   const { memory } = job

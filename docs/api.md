@@ -50,6 +50,8 @@ If a reply is lost, retry the same UUID and immutable payload. An identical repl
 
 ## Item reads, pages and revisions
 
+Both journal views consume the same ready item and day page. The accepted head is the current_revision field, paired with version. View selection is local to the client. Date and ordering are based on capture time. Pending and failed-upload memories reject revision writes. [Journal contract](journal-contract.md)
+
 Read a ready record by UUID. For a journal query, pass either `day=YYYY-MM-DD` or both `from_day` and `to_day`. The range is inclusive and spans at most 31 calendar days. `limit` defaults to 50 and accepts 1–100. The result contains `journal_zone`, `from_day`, `to_day`, `items` in ascending `(captured_at, id)` order, and `next_cursor` or null. For example, request `GET /api/v1/memories?from_day=2026-11-28&to_day=2026-11-30&limit=20`. Use the returned cursor verbatim with the same dates. Cursors are signed and bound to the owner, zone and bounds. A zone or owner-secret change requires a fresh page. Refresh from the first page to see late arrivals that sort before a cursor already used.
 
 Write a manual revision with a new UUID, the current `expected_version`, and at least one of `text` or `note`. It is a complete display and note snapshot. An omitted field is null and the originals remain separately available.

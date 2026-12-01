@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -40,6 +41,13 @@ import java.util.UUID
 
 private val dayLabel = DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy", Locale.ENGLISH)
 
+internal enum class JournalView(val label: String) {
+    ORIGINAL("Original Timeline"), REFINED("Refined Journal");
+
+    fun text(record: MemoryRecord): String = if (this == ORIGINAL) record.original else record.displayText
+    fun note(record: MemoryRecord): String? = if (this == ORIGINAL) record.originalNote else record.currentNote
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TodayPane(
@@ -62,7 +70,10 @@ internal fun TodayPane(
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { DayNavigation(day, workspace.isToday, workspace) }
+        item {
+            DayNavigation(day, workspace.isToday, workspace)
+            JournalViews(workspace)
+        }
         item { JournalStatus(workspace, onConnect) }
         workspace.queueStatus?.let { status -> item { StatusText(status, error = status.startsWith("Could not")) } }
         workspace.journalNotice?.let { notice -> item { StatusText(notice) } }
@@ -81,8 +92,18 @@ internal fun TodayPane(
                     Text("Saved on this phone · ${mediaStateLabel(entry.job.state)}")
                     StatusText("The server copy appears here after upload. Manage this item from Capture.")
                 }
-                is TimelineEntry.Saved -> SavedEntryCard(entry.record, zone) { select(entry.id) }
+                is TimelineEntry.Saved -> SavedEntryCard(entry.record, zone, workspace.journalView) { select(entry.id) }
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun JournalViews(workspace: MobileWorkspace) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        JournalView.entries.forEach { view ->
+            FilterChip(selected = workspace.journalView == view, onClick = { workspace.selectJournalView(view) }, label = { Text(view.label) })
         }
     }
 }
@@ -127,7 +148,7 @@ private fun JournalStatus(workspace: MobileWorkspace, onConnect: () -> Unit) {
 }
 
 @Composable
-private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, onClick: () -> Unit) {
+private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, view: JournalView, onClick: () -> Unit) {
     OutlinedCard(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
@@ -136,7 +157,8 @@ private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, onClick: () -> Un
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             RecordMetadata(record, zone)
-            Text(entrySummary(record), style = MaterialTheme.typography.bodyLarge, maxLines = 4, overflow = TextOverflow.Ellipsis)
+            val summary = entrySummary(record, view)
+            if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodyLarge, maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -144,7 +166,10 @@ private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, onClick: () -> Un
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack: () -> Unit, copy: (String) -> Unit) {
-    val edit = workspace.edit?.takeIf { it.id == record.id }
+    val view = workspace.journalView
+    val draft = workspace.edit?.takeIf { it.id == record.id }
+    val edit = draft.takeIf { view == JournalView.REFINED }
+    val savedText = view.text(record)
     var copied by remember(record.id) { mutableStateOf<String?>(null) }
     var confirmDelete by remember(record.id) { mutableStateOf(false) }
     val canEdit = !workspace.busy && !workspace.journalLoading && workspace.journalProblem == null
@@ -152,34 +177,39 @@ private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         TextButton(onClick = onBack) { Text("Back to day") }
         SectionTitle("Entry")
+        JournalViews(workspace)
+        if (edit != null || workspace.journalProblem != null) {
+            TextButton(onClick = { workspace.refreshJournal() }, enabled = !workspace.busy && !workspace.journalLoading) {
+                Text("Refresh entry")
+            }
+        }
         workspace.journalProblem?.let {
             StatusText(it.message, error = true)
             StatusText("Showing the last loaded copy.")
         }
         EntryPanel {
             RecordMetadata(record, workspace.zone)
-            if (edit == null) {
-                if (record.displayText.isNotEmpty()) EntryText("Display text", record.displayText)
-                else if (record.currentNote == null) Text("Media entry")
-            } else {
+            val revision = record.currentRevision.takeIf { view == JournalView.REFINED }
+            if (revision != null) StatusText("${if (revision.kind == "accepted") "Accepted revision" else "Manual revision"} · Version ${revision.resultVersion}")
+            if (savedText.isNotEmpty()) EntryText(if (revision == null) "Original" else "Saved text", savedText)
+            view.note(record)?.let { EntryText("Note", it) }
+            if (edit != null) {
                 OutlinedTextField(edit.text, workspace::changeEdit, Modifier.fillMaxWidth(),
-                    enabled = !workspace.busy, label = { Text("Display text") }, minLines = 3, maxLines = 8,
+                    enabled = !workspace.busy, label = { Text("Revision text") }, minLines = 3, maxLines = 8,
                     isError = !validText(edit.text),
                     supportingText = if (!validText(edit.text)) ({ Text("Enter 1–10,000 characters with some text.") }) else null)
+                if (edit.base.version != record.version) {
+                    StatusText("A newer version exists. Your unsaved text is still here.", error = true)
+                    TextButton(onClick = { workspace.useLatestEditBase(record) }, enabled = canEdit) { Text("Use latest version as base") }
+                }
             }
-            if (record.original.isNotEmpty()) {
-                EntryText(if (record.originalTranscript != null) "Original transcript" else "Original text", record.original)
-            }
-            record.currentNote?.let { EntryText("Note", it) }
             if (record.assets.isNotEmpty()) RecordAttachments(workspace, record)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (edit == null && record.displayText.isNotEmpty()) {
-                    OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = canEdit) { Text("Edit display text") }
-                    TextButton(onClick = { copy(record.displayText); copied = "Display text copied." }) { Text("Copy") }
-                    if (record.original.isNotEmpty()) {
-                        TextButton(onClick = { copy(record.original); copied = "Original copied." }) { Text("Copy original") }
-                    }
-                } else if (edit != null) {
+                if (edit == null) {
+                    if (view == JournalView.REFINED && savedText.isNotEmpty())
+                        OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = canEdit) { Text("Edit revision") }
+                    if (savedText.isNotEmpty()) TextButton(onClick = { copy(savedText); copied = "Text copied." }) { Text("Copy") }
+                } else {
                     Button(onClick = { workspace.saveEdit(record) }, enabled = canEdit && validText(edit.text)) {
                         Text("Save edit")
                     }
@@ -187,9 +217,10 @@ private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack
                 }
             }
             copied?.let { StatusText(it) }
-            workspace.editError?.let { StatusText(it, error = true) }
+            if (view == JournalView.REFINED) workspace.editError?.let { StatusText(it, error = true) }
+            workspace.journalNotice?.let { StatusText(it) }
         }
-        if (edit == null) {
+        if (draft == null) {
             OutlinedButton(onClick = { confirmDelete = true }, enabled = canEdit) { Text("Delete entry") }
         }
         workspace.deleteError?.let { StatusText(it, error = true) }
@@ -225,11 +256,11 @@ private fun RecordMetadata(record: MemoryRecord, zone: ZoneId) {
         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private fun entrySummary(record: MemoryRecord): String {
+private fun entrySummary(record: MemoryRecord, view: JournalView): String {
     val attachments = attachmentSummary(record)
-    val text = record.displayText.ifEmpty { record.currentNote.orEmpty() }
+    val text = view.text(record).ifEmpty { view.note(record).orEmpty() }
     return when {
-        text.isEmpty() -> attachments ?: "Media entry"
+        text.isEmpty() -> attachments.orEmpty()
         attachments == null -> text
         else -> "$attachments\n$text"
     }

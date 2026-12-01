@@ -66,7 +66,9 @@ internal data class VoiceAttempt(
     val partial: String? = null,
 )
 
-internal data class EntryEdit(val id: UUID, val text: String)
+internal data class EntryEdit(val base: MemoryRecord, val text: String) {
+    val id: UUID get() = base.id
+}
 
 /** Reuses a revision ID only for an identical retry, so a lost reply can be confirmed by reading it back. */
 private data class RevisionAttempt(val memoryId: UUID, val revisionId: UUID, val text: String, val version: Long)
@@ -130,6 +132,8 @@ internal class MobileWorkspace(
     var editError by mutableStateOf<String?>(null)
         private set
     var edit by mutableStateOf<EntryEdit?>(null)
+        private set
+    var journalView by mutableStateOf(JournalView.ORIGINAL)
         private set
     var deleteError by mutableStateOf<String?>(null)
         private set
@@ -310,6 +314,7 @@ internal class MobileWorkspace(
         client = owner?.client()
         url = owner?.url
         edit = null
+        journalView = JournalView.ORIGINAL
         editError = null
         deleteError = null
         journalNotice = null
@@ -502,8 +507,18 @@ internal class MobileWorkspace(
 
     fun startEdit(record: MemoryRecord) {
         if (journalLoading || journalProblem != null || records?.contains(record) != true) return
-        if (edit?.id != record.id) edit = EntryEdit(record.id, record.displayText)
+        if (edit?.id != record.id) edit = EntryEdit(record, record.displayText)
         editError = null
+    }
+
+    fun selectJournalView(view: JournalView) { journalView = view }
+
+    fun useLatestEditBase(record: MemoryRecord) {
+        if (busy || journalLoading || journalProblem != null || records?.contains(record) != true) return
+        val draft = edit?.takeIf { it.id == record.id } ?: return
+        edit = draft.copy(base = record)
+        editError = null
+        revisionAttempt = null
     }
 
     fun changeEdit(text: String) {
@@ -513,23 +528,32 @@ internal class MobileWorkspace(
     fun cancelEdit() {
         edit = null
         editError = null
+        revisionAttempt = null
     }
 
     fun saveEdit(record: MemoryRecord) = work {
         val api = client ?: return@work
         if (journalLoading || journalProblem != null || records?.contains(record) != true) return@work
-        val text = edit?.takeIf { it.id == record.id }?.text?.takeIf(::validText) ?: return@work
-        val attempt = revisionAttempt?.takeIf { it.memoryId == record.id && it.text == text && it.version == record.version }
-            ?: RevisionAttempt(record.id, UUID.randomUUID(), text, record.version)
+        val draft = edit?.takeIf { it.id == record.id && validText(it.text) } ?: return@work
+        val oldAttempt = revisionAttempt?.takeIf { it.memoryId == record.id && it.text == draft.text && it.version == draft.base.version }
+        if (draft.base.version != record.version && oldAttempt == null) {
+            editError = "This entry changed elsewhere. Compare the saved text and choose Use latest version as base."
+            return@work
+        }
+        val attempt = oldAttempt ?: RevisionAttempt(record.id, UUID.randomUUID(), draft.text, draft.base.version)
+        val connection = connectionVersion
         revisionAttempt = attempt
         editError = null
         try {
-            val updated = withContext(io) { api.revise(record, attempt.revisionId, text) }
+            val updated = withContext(io) { api.revise(draft.base, attempt.revisionId, attempt.text) }
+            if (connection != connectionVersion) return@work
             loadedRecords = loadedRecords?.map { if (it.id == record.id && it.version <= updated.version) updated else it }
             edit = null
             revisionAttempt = null
+            journalNotice = "Revision saved."
         } catch (error: IOException) {
             currentCoroutineContext().ensureActive()
+            if (connection != connectionVersion) return@work
             if (error is CaptureApiException && error.status in listOf(401, 403)) lockJournal()
             else editError = apiMessage(error)
         }

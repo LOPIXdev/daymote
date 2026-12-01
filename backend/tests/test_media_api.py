@@ -81,6 +81,45 @@ class MediaApiTest(MediaApiBase):
         response = client.post("/api/v1/auth/login", headers={"Origin": ORIGIN}, json={"credential": self.owner_secret})
         return {"Origin": ORIGIN, "X-CSRF-Token": response.json()["csrf_token"]}
 
+    def test_journal_revision_needs_ready_assets_and_preserves_mixed_original_bytes(self):
+        photo, audio = asset(PHOTO), asset(AUDIO, "audio", "audio/mpeg", "tone.mp3")
+        memory = declaration(photo, audio)
+        url = f"{API}/{memory['id']}"
+        write = {"id": str(uuid4()), "expected_version": 0, "note": " Reviewed media note \n"}
+        with TestClient(app) as client:
+            _, phone = self.device()
+            _, capture = self.device("capture")
+            owner = self.login(client)
+            self.expect(client.post(API, headers=phone, json=memory), 201)
+            self.expect(self.put(client, memory, photo, PHOTO, phone), 201)
+            self.expect(self.put(client, memory, audio, AUDIO[:-1], phone), 422, "size_mismatch")
+            self.expect(client.post(url + "/revisions", headers=owner, json=write), 404, "memory_not_found")
+            self.expect(client.post(url + "/finalize", headers=phone), 409, "media_incomplete")
+            self.assertEqual(self.expect(client.get(API, headers=owner, params={"day": "2026-12-01"}), 200).json()["items"], [])
+            self.expect(self.put(client, memory, audio, AUDIO, phone), 201)
+            self.expect(client.post(url + "/finalize", headers=phone), 200)
+            before = self.expect(client.get(url, headers=owner), 200).json()
+            revision = self.expect(client.post(url + "/revisions", headers=owner, json=write), 201).json()
+            after = self.expect(client.get(url, headers=phone), 200).json()
+            self.assertEqual(after.pop("current_revision"), revision)
+            self.assertEqual(after.pop("version"), 1)
+            self.assertIsNone(before.pop("current_revision"))
+            self.assertEqual(before.pop("version"), 0)
+            self.assertEqual(after, before)
+            self.assertIsNone(revision["text"])
+            self.assertEqual(revision["note"], write["note"])
+            for item, body in ((photo, PHOTO), (audio, AUDIO)):
+                full = self.expect(client.get(content(memory, item), headers=phone), 200)
+                self.assertEqual(full.content, body)
+                ranged = self.expect(client.get(content(memory, item), headers={**owner, "Range": "bytes=0-7"}), 206)
+                self.assertEqual(ranged.content, body[:8])
+                self.expect(client.get(content(memory, item), headers=capture), 403, "insufficient_scope")
+            self.expect(client.post(url + "/revisions", headers=capture, json=write), 403, "insufficient_scope")
+            self.expect(client.post(url + "/revisions", headers=owner, json=write), 409, "revision_conflict")
+            self.expect(client.delete(url, headers=owner), 204)
+            self.expect(client.get(url + "/revisions/" + write["id"], headers=owner), 404, "revision_not_found")
+            self.expect(client.post(url + "/revisions", headers=owner, json=write), 404, "memory_not_found")
+
     def test_finalize_refuses_to_acknowledge_missing_or_corrupt_ready_originals(self) -> None:
         image = asset(PHOTO)
         memory = declaration(image)

@@ -1,7 +1,8 @@
 import { UUID } from './memories.ts'
 
-export type Route = { kind: 'today' | 'capture' | 'settings' }
-  | { kind: 'archive', day?: string } | { kind: 'entry', id: string }
+export type JournalView = 'original' | 'refined'
+type JournalLocation = { kind: 'today' } | { kind: 'archive', day?: string } | { kind: 'entry', id: string }
+export type Route = { kind: 'capture' | 'settings' } | (JournalLocation & { view?: 'refined' })
 
 export function calendarDay(value: string) {
   if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value) || value.startsWith('0000')) return false
@@ -10,13 +11,21 @@ export function calendarDay(value: string) {
 }
 
 export function readRoute(hash = location.hash): Route {
-  const [section, value, ...rest] = hash.slice(1).split('/')
+  const [path, search] = hash.slice(1).split('?')
+  const [section, value, ...rest] = path.split('/')
+  const view = search === 'view=refined' ? { view: 'refined' as const } : {}
   if (rest.length) return { kind: 'today' }
   if ((section === 'capture' || section === 'settings') && value === undefined) return { kind: section }
-  if (section === 'archive' && (value === undefined || calendarDay(value))) return { kind: 'archive', day: value }
-  if (section === 'entry' && UUID.test(value ?? '')) return { kind: 'entry', id: value.toLowerCase() }
+  if (section === 'today' && value === undefined) return { kind: 'today', ...view }
+  if (section === 'archive' && (value === undefined || calendarDay(value))) return { kind: 'archive', day: value, ...view }
+  if (section === 'entry' && UUID.test(value ?? '')) return { kind: 'entry', id: value.toLowerCase(), ...view }
   return { kind: 'today' }
 }
 
-export const archiveLink = (day: string) => `#archive/${day}`
-export const entryLink = (id: string) => `#entry/${id}`
+export function journalLink(route: JournalLocation, view: JournalView) {
+  const path = route.kind === 'entry' ? `entry/${route.id}` : route.kind === 'archive' && route.day ? `archive/${route.day}` : route.kind
+  return `#${path}${view === 'refined' ? '?view=refined' : ''}`
+}
+
+export const archiveLink = (day: string, view: JournalView = 'original') => journalLink({ kind: 'archive', day }, view)
+export const entryLink = (id: string, view: JournalView = 'original') => journalLink({ kind: 'entry', id }, view)

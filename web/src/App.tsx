@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { logout, requiresLogin, type Login } from './api'
 import { Icon, Mark } from './Icon'
-import { readRoute } from './navigation'
+import { journalLink, readRoute } from './navigation'
 import { SignIn } from './SignIn'
 import { Workspace } from './Workspace'
 import { forgetSession, openSession, readSession, watchSession } from './session'
@@ -13,6 +13,7 @@ export function App() {
   const [busy, setBusy] = useState(false)
   const [shellMessage, setShellMessage] = useState('')
   const [online, setOnline] = useState(navigator.onLine)
+  const view = 'view' in route ? route.view ?? 'original' : 'original'
   const main = useRef<HTMLElement>(null)
   const privateHeading = useRef<HTMLHeadingElement>(null)
 
@@ -76,8 +77,8 @@ export function App() {
           <Icon name="capture"/>Capture
         </a>
         <nav aria-label="Workspace">
-          <a className="control" href="#today" aria-current={route.kind === 'today' ? 'page' : undefined}>Today</a>
-          <a className="control" href="#archive" aria-current={route.kind === 'archive' ? 'page' : undefined}>Archive</a>
+          <a className="control" href={journalLink({ kind: 'today' }, view)} aria-current={route.kind === 'today' ? 'page' : undefined}>Today</a>
+          <a className="control" href={journalLink({ kind: 'archive' }, view)} aria-current={route.kind === 'archive' ? 'page' : undefined}>Archive</a>
           <a className="control" href="#settings" aria-current={route.kind === 'settings' ? 'page' : undefined}>Settings</a>
         </nav>
       </> : <span className="account"><Icon name="lock"/>Private workspace</span>}

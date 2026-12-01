@@ -2,10 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorMessage, requiresLogin } from './api'
 import { Capture } from './Capture'
 import { ConfirmDialog } from './ConfirmDialog'
-import { dayItems, itemText, itemTime, matchesQueuedMedia, type TimelineItem } from './day'
+import { dayItems, itemTime, journalContent, matchesQueuedMedia, type TimelineItem } from './day'
 import { MediaDelivery, mediaStatusLabel } from './MediaDelivery'
 import { dayLabel, journalDay, matchesOriginal, shiftDay, type MemoryRecord } from './memories'
-import { archiveLink, calendarDay, type Route } from './navigation'
+import { archiveLink, calendarDay, journalLink, type Route } from './navigation'
 import { deleteMemory } from './records'
 import { readSession, type Session } from './session'
 import { CopyText, EntryDetail, JournalCards, LocalEntry, QuarantineEntry } from './Timeline'
@@ -49,8 +49,11 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   }, [route.kind, entryId])
 
   const { day, today, zone, records, entry, status } = journal
+  const view = 'view' in route ? route.view ?? 'original' : 'original'
+  const journalRoute = route.kind === 'archive' ? { kind: 'archive' as const, day }
+    : route.kind === 'entry' || route.kind === 'today' ? route : undefined
   const items = day ? dayItems(records ?? [], pending, day, zone, media.jobs) : []
-  const dayText = items.map(itemText).filter(Boolean).join('\n\n')
+  const dayText = items.map(item => journalContent(item, view).text).filter(Boolean).join('\n\n')
   const localDetail = entryId ? pending.find(row => row.memory.id === entryId) : undefined
   const queuedMedia = entryId ? media.jobs.find(job => job.id === entryId) : undefined
   const detail: TimelineItem | undefined = localDetail && (!entry || (!localDetail.blocked && matchesOriginal(entry, localDetail.memory)))
@@ -104,9 +107,14 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
 
     <Capture visible={route.kind === 'capture'} save={accept} delivery={delivery} transfer={media.transfer} active={active}/>
 
+    {journalRoute && <nav className="journal-views" aria-label="Journal view">
+      <a className="control" href={journalLink(journalRoute, 'original')} aria-current={view === 'original' ? 'page' : undefined}>Original Timeline</a>
+      <a className="control" href={journalLink(journalRoute, 'refined')} aria-current={view === 'refined' ? 'page' : undefined}>Refined Journal</a>
+    </nav>}
+
     {day && <section aria-labelledby="journal-heading journal-date">
       <div className="section-head">
-        <div><h2 id="journal-heading">Original Timeline</h2>
+        <div><h2 id="journal-heading">{view === 'refined' ? 'Refined Journal' : 'Original Timeline'}</h2>
           <p id="journal-date" aria-live="polite"><time dateTime={day}>{dayLabel(day)}</time></p>
           <span>{zone}{journal.provisionalZone ? ' · provisional journal zone' : ''}</span></div>
         <button className="outlined" disabled={!online} onClick={refresh}>Refresh</button>
@@ -114,11 +122,11 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       {route.kind === 'archive' && <div className="day-nav">
         <label className="day-pick">Journal day<input type="date" value={day} min="0001-01-01" max={today} required onChange={event => {
           const date = event.currentTarget.value
-          if (calendarDay(date) && date <= today) location.hash = archiveLink(date)
+          if (calendarDay(date) && date <= today) location.hash = archiveLink(date, view)
         }}/></label>
-        <a className="control outlined" href={archiveLink(previousDay ?? day)} aria-disabled={!previousDay || undefined}
+        <a className="control outlined" href={archiveLink(previousDay ?? day, view)} aria-disabled={!previousDay || undefined}
           onClick={event => { if (!previousDay) event.preventDefault() }}>Previous day</a>
-        <a className="control outlined" href={archiveLink(nextDay ?? day)} aria-disabled={!nextDay || undefined}
+        <a className="control outlined" href={archiveLink(nextDay ?? day, view)} aria-disabled={!nextDay || undefined}
           onClick={event => { if (!nextDay) event.preventDefault() }}>Next day</a>
       </div>}
       {!online && <p role="status">{records ? 'Offline. Showing the last loaded copy of this day.' : 'Offline. Only entries pending on this device are available for this day.'}</p>}
@@ -129,13 +137,13 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       </div>}
       {items.length > 0 && <>
         {dayText && <div className="day-actions"><CopyText text={dayText} label="Copy day"/></div>}
-        <JournalCards items={items} zone={zone} access={playback}/>
+        <JournalCards items={items} zone={zone} access={playback} view={view}/>
       </>}
     </section>}
 
     {route.kind === 'entry' && <>
       <div className="section-head">
-        <a ref={back} className="control outlined" href={detailDay === today ? '#today' : archiveLink(detailDay)}>Back to journal</a>
+        <a ref={back} className="control outlined" href={detailDay === today ? journalLink({ kind: 'today' }, view) : archiveLink(detailDay, view)}>Back to journal</a>
         <button className="outlined" disabled={!online} onClick={refresh}>Refresh</button>
       </div>
       {!online && <p role="status">{entry ? 'Offline. Showing the last loaded copy of this entry.' : 'Offline. Reconnect to check the server for this entry.'}</p>}
@@ -143,7 +151,8 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       {online && status === 'error' && <p role="alert">Could not load this entry.{entry ? ' Showing the last loaded copy.' : ' Select Refresh to try again.'}</p>}
       {online && entryMissing && <p role="status">This entry is no longer in your journal.</p>}
       {entryError && <p role="alert">{entryError}</p>}
-      {detail && <EntryDetail key={route.id} item={detail} zone={zone} access={playback} canDelete={online && status === 'ready'} remove={remove} onError={cause => {
+      {detail && <EntryDetail key={route.id} item={detail} zone={zone} access={playback} view={view} refresh={refresh}
+        canDelete={online && status === 'ready'} remove={remove} onError={cause => {
         if (!active()) return
         if (requiresLogin(cause)) expire()
         else { setEntryError(errorMessage(cause)); refresh() }

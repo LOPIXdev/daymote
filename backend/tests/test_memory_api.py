@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from backend.auth import issue_device
 from backend.legacy_storage import legacy_memory
 from backend.main import app
-from backend.memory import InitialReview, MemoryCreate
+from backend.memory import InitialReview, MemoryCreate, RevisionWrite
 from backend.storage import Storage
 from backend.time_values import utc_stamp
 
@@ -246,6 +246,43 @@ class MemoryApiTest(unittest.TestCase):
             changed = cursor[:-1] + ("0" if cursor[-1] != "0" else "1")
             for params in ({**DAY, "cursor": changed}, {**bounds, "cursor": cursor}, {**DAY, "cursor": "invalid"}):
                 self.expect(client.get(API, headers=phone, params=params), 422, "invalid_cursor")
+
+    def test_accepted_projection_keeps_dst_order_and_original_when_a_late_capture_arrives(self):
+        first, tie, repeated_hour, late = [str(UUID(int=n)) for n in range(1, 5)]
+        with patch.dict(os.environ, {"DAYMOTE_JOURNAL_ZONE": "America/New_York"}), TestClient(app) as client:
+            phone = self.device()
+            owner = self.login(client)
+            day = {"day": "2026-11-01", "limit": 1}
+            for id_text, instant in ((tie, "2026-11-01T01:30:00-04:00"), (first, "2026-11-01T05:30:00Z"),
+                                     (repeated_hour, "2026-11-01T01:30:00-05:00")):
+                self.expect(client.post(API, headers=phone, json=payload(id=id_text, captured_at=instant)), 201)
+            before = self.expect(client.get(API, headers=owner, params=day), 200)
+            original = before["items"][0]
+            self.assertEqual((original["id"], before["journal_zone"]), (first, "America/New_York"))
+            path = f"{API}/{first}/revisions"
+            account = self.storage.owner_id()
+            proposal = uuid4()
+            app.state.memories.write_revision(account, UUID(first), RevisionWrite(
+                id=proposal, kind="ai_proposal", expected_version=0, text="Synthetic proposal fixture", provenance="fixture"))
+            self.expect(client.get(f"{path}/{proposal}", headers=owner), 404, "revision_not_found")
+            self.assertEqual(self.expect(client.get(API, headers=owner, params=day), 200), before)
+            accepted = uuid4()
+            app.state.memories.write_revision(account, UUID(first), RevisionWrite(
+                id=accepted, kind="accepted", expected_version=0, proposal_id=proposal))
+            after = self.expect(client.get(API, headers=owner, params=day), 200)
+            ready = after["items"][0]
+            self.assertEqual(ready["current_revision"], self.expect(client.get(f"{path}/{accepted}", headers=phone), 200))
+            self.assertEqual((ready["current_revision"]["kind"], ready["version"]), ("accepted", 1))
+            self.assertEqual({k: v for k, v in ready.items() if k not in {"version", "current_revision"}},
+                             {k: v for k, v in original.items() if k not in {"version", "current_revision"}})
+            self.assertEqual(after["next_cursor"], before["next_cursor"])
+            second = self.expect(client.get(API, headers=owner, params={**day, "cursor": after["next_cursor"]}), 200)
+            third = self.expect(client.get(API, headers=owner, params={**day, "cursor": second["next_cursor"]}), 200)
+            self.assertEqual([second["items"][0]["id"], third["items"][0]["id"]], [tie, repeated_hour])
+            self.expect(client.post(API, headers=phone, json=payload(id=late, captured_at="2026-11-01T04:00:00Z")), 201)
+            refreshed = self.expect(client.get(API, headers=owner, params={**day, "limit": 4}), 200)
+            self.assertEqual([item["id"] for item in refreshed["items"]], [late, first, tie, repeated_hour])
+            self.assertEqual(refreshed["items"][1], ready)
 
     def test_invalid_payload_path_query_and_limits_are_redacted(self):
         with TestClient(app) as client:

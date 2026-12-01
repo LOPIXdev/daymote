@@ -109,6 +109,7 @@ class CaptureApiTest {
             assertEquals(401, assertThrows(CaptureApiException::class.java) { api.revise(current, revisionId, "Edited") }.status)
             assertEquals(before + 1, server.requestCount)
             server.enqueue(MockResponse().setResponseCode(201).setBody(revision(revisionId, 0, "Different", "Kept note")))
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":"revision_not_found"}"""))
             assertThrows(ProtocolException::class.java) { api.revise(current, revisionId, "Edited") }
             server.enqueue(MockResponse().setBody(page(emptyList(), null, day = "2026-11-27")))
             assertThrows(ProtocolException::class.java) { api.listDay(LocalDate.parse("2026-11-28")) }

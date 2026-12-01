@@ -14,6 +14,7 @@ import { preview } from 'vite'
 import { mediaHarness, verifyMedia } from './media-browser.mjs'
 import { verifyCapture } from './capture-browser.mjs'
 import { verifyDesktop } from './desktop-browser.mjs'
+import { verifyJournal } from './journal-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -708,6 +709,7 @@ try {
 
   await verifyCapture(context, origin, rotated)
   await verifyDesktop(context, origin, rotated, root, phoneHeaders)
+  await verifyJournal(context, origin, rotated, phoneHeaders)
   await verifyMedia(context, origin, rotated)
 } catch (error) {
   testFailure = error

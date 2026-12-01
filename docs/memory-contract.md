@@ -37,6 +37,8 @@ Explicit deletion atomically removes the memory, assets, upload attempts and rev
 
 ## Revision history
 
+SP6.1 projects Original Timeline and Refined Journal from one ready page and its accepted pointer. A null head text falls back to the original text or transcript. A null head note is the saved null value. The original note remains available in Original Timeline. Day membership, capture order and media are independent of revision selection. [Journal contract](journal-contract.md)
+
 Revision rows are immutable and keyed by owner, memory and revision UUID. Each row stores a kind, provenance, server UTC creation time, nullable display text and note, expected input version, and a source revision UUID when the input version is above zero. Versions advance only through a manual write or acceptance. A manual write stores an owner-authored display and note snapshot. An AI proposal stores its generator provenance and source version without advancing the accepted version. Acceptance creates a new row that references the proposal and copies its exact snapshot. An omitted text or note in a snapshot is null and the original fields remain available.
 
 The expected version must equal the current accepted version in the write transaction. A proposal can be accepted only for its original memory and unchanged source version. Stale writes, changed proposal inputs and duplicate revision IDs conflict. Proposals are retained as history. The original content, capture timestamps and attachment declarations remain immutable. Pending memories reject revisions.

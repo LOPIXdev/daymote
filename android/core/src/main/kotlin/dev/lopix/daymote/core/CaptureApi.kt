@@ -293,21 +293,26 @@ class CaptureApi(private val config: CaptureApiConfig) {
     fun revise(record: MemoryRecord, revisionId: UUID, text: String): MemoryRecord {
         val note = record.currentNote
         val url = memoryUrl(record.id).newBuilder().addPathSegment("revisions").build()
+        fun verify(revision: RevisionRecord): RevisionRecord {
+            if (revision.id != revisionId || revision.kind != "manual" || revision.provenance != "owner_manual" ||
+                revision.text != text || revision.note != note || revision.sourceRevisionId != record.currentRevision?.id ||
+                revision.inputVersion != record.version || revision.resultVersion != record.version + 1
+            ) throw ProtocolException("Revision response did not acknowledge the submitted snapshot.")
+            return revision
+        }
         val revision = try {
-            decode<RevisionRecord>(request(url, "POST", setOf(201), encode(RevisionWrite(revisionId, record.version, text, note))))
+            verify(decode<RevisionRecord>(request(url, "POST", setOf(201), encode(RevisionWrite(revisionId, record.version, text, note)))))
         } catch (error: IOException) {
-            val maybeCommitted = error !is CaptureApiException || (error.status == 409 && error.detail == "revision_conflict")
+            val maybeCommitted = error !is CaptureApiException || error.status >= 500 || error.status == 408 ||
+                (error.status == 409 && error.detail == "revision_conflict")
             if (!maybeCommitted) throw error
-            try {
+            val saved = try {
                 getRevision(record.id, revisionId)
-            } catch (_: IOException) {
+            } catch (readError: IOException) {
+                if (readError is CaptureApiException && readError.status in listOf(401, 403)) throw readError
                 throw error
             }
-        }
-        if (revision.id != revisionId || revision.text != text || revision.note != note ||
-            revision.inputVersion != record.version || revision.resultVersion != record.version + 1
-        ) {
-            throw ProtocolException("Revision response did not acknowledge the submitted snapshot.")
+            verify(saved)
         }
         return record.copy(version = revision.resultVersion, currentRevision = revision)
     }

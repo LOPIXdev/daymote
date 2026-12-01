@@ -851,13 +851,13 @@ class MobileWorkspaceTest {
 
     private fun disconnect() = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
 
-    private fun record(note: String? = null) = """
+    private fun record(note: String? = null, version: Long = 0, head: String = "null") = """
         {
             "id":"$id", "captured_at":"$captureTime", "received_at":"$captureTime", "capture_method":"text",
             "source":"android", "capture_offset_minutes":null, "capture_zone":null,
             "original_text":${Json.encodeToString(raw)}, "original_transcript":null, "transcript_segments":[],
             "original_note":${note?.let { Json.encodeToString(it) } ?: "null"}, "original_audio_asset_id":null, "assets":[],
-            "state":"ready", "version":0, "current_revision":null
+            "state":"ready", "version":$version, "current_revision":$head
         }
     """.trimIndent()
 
@@ -872,4 +872,38 @@ class MobileWorkspaceTest {
 
     private fun item(id: String, time: Instant): MemoryRecord =
         MemoryRecord(UUID.fromString(id), time, time, CaptureMethod.TEXT, CaptureSource.ANDROID, originalText = raw, state = "ready", version = 0)
+
+    @Test
+    fun `journal projection switch preserves the dirty draft and a refresh cannot rebase it implicitly`() = runTest {
+        exercise { model, server, _ ->
+            server.enqueue(response(200, page(record(note = "Original note"))))
+            model.refreshJournal()
+            advanceUntilIdle()
+            val before = checkNotNull(model.records).single()
+            val selected = model.day
+            model.selectJournalView(JournalView.REFINED)
+            model.startEdit(before)
+            model.changeEdit("Local unsaved draft")
+            model.selectJournalView(JournalView.ORIGINAL)
+            val accepted = revision(UUID.randomUUID().toString(), "Independently saved", null)
+            server.enqueue(response(200, page(record(note = "Original note", version = 1, head = accepted))))
+            model.refreshJournal()
+            advanceUntilIdle()
+            val latest = checkNotNull(model.records).single()
+            assertEquals(selected, model.day)
+            assertEquals(raw, JournalView.ORIGINAL.text(latest))
+            assertEquals("Original note", JournalView.ORIGINAL.note(latest))
+            assertEquals("Independently saved", JournalView.REFINED.text(latest))
+            assertNull(JournalView.REFINED.note(latest))
+            model.selectJournalView(JournalView.REFINED)
+            model.saveEdit(latest)
+            advanceUntilIdle()
+            assertEquals(2, server.requestCount)
+            assertEquals(0L, model.edit?.base?.version)
+            assertEquals("Local unsaved draft", model.edit?.text)
+            model.useLatestEditBase(latest)
+            assertEquals(1L, model.edit?.base?.version)
+            assertEquals("Local unsaved draft", model.edit?.text)
+        }
+    }
 }

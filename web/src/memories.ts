@@ -83,8 +83,8 @@ export function currentNote(record: MemoryRecord): string | null {
   return record.current_revision ? record.current_revision.note : record.original_note
 }
 
-export function validText(text: string) {
-  return /[^\p{White_Space}\u001c-\u001f]/u.test(text) && !/[\ud800-\udfff]/u.test(text) && Array.from(text).length <= 10000
+export function validText(text: string, limit = 10000) {
+  return /[^\p{White_Space}\u001c-\u001f]/u.test(text) && !/[\ud800-\udfff]/u.test(text) && Array.from(text).length <= limit
 }
 
 // Keep the API's microsecond ordering when records share a millisecond.

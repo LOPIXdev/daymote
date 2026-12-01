@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { beginDraft, journalDay, legacyToMemory, textMemory, validText } from '../src/memories.ts'
 import { createMemory, deleteMemory, listDay, readMemory, reviseMemory } from '../src/records.ts'
-import { dayItems, itemId } from '../src/day.ts'
+import { dayItems, itemId, journalContent } from '../src/day.ts'
 import { login, requiresLogin } from '../src/api.ts'
 import { openSession, readSession } from '../src/session.ts'
 import { terminalReason } from '../src/queue.ts'
@@ -138,37 +138,56 @@ test('hash routes validate journal calendar days and UUIDs', () => {
   assert.deepEqual(readRoute('#settings'), { kind: 'settings' })
   assert.deepEqual(readRoute(archiveLink('2028-02-29')), { kind: 'archive', day: '2028-02-29' })
   assert.deepEqual(readRoute(entryLink(original.id)), { kind: 'entry', id: original.id })
+  assert.deepEqual(readRoute(archiveLink('2028-02-29', 'refined')), { kind: 'archive', day: '2028-02-29', view: 'refined' })
+  assert.deepEqual(readRoute(entryLink(original.id, 'refined')), { kind: 'entry', id: original.id, view: 'refined' })
   for (const hash of ['#entry/no-id', '#archive/2026-02-29', '#archive/0000-01-01', '#archive/2026-04-31', '#capture/other']) {
     assert.deepEqual(readRoute(hash), { kind: 'today' })
   }
   assert.equal(calendarDay('2026-13-01'), false)
 })
 
-test('a revision carries the note forward and confirms a lost reply by reading its own ID', async t => {
+test('a revision snapshots the submitted text and note and confirms a lost reply by its own ID', async t => {
   const current = record(original, { original_note: 'Kept note' })
   const revisionId = crypto.randomUUID()
-  const committed = revisionOf(revisionId, 0, 'Edited', 'Kept note')
+  const content = { text: 'Edited', note: '  Edited note\r\n' }
+  const committed = revisionOf(revisionId, 0, content.text, content.note)
   const calls = []
   const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
     calls.push({ url, ...init })
     if (init.method === 'POST') throw new TypeError('connection reset')
     return Response.json(committed)
   })
-  const updated = await reviseMemory('csrf', current, 'Edited', revisionId)
-  assert.deepEqual(JSON.parse(calls[0].body), { id: revisionId, expected_version: 0, text: 'Edited', note: 'Kept note' })
+  const updated = await reviseMemory('csrf', current, content, revisionId)
+  assert.deepEqual(JSON.parse(calls[0].body), { id: revisionId, expected_version: 0, ...content })
   assert.equal(calls[1].url, `/api/v1/memories/${original.id}/revisions/${revisionId}`)
-  assert.deepEqual([updated.version, updated.current_revision, updated.original_text], [1, committed, original.original_text])
+  assert.deepEqual(updated, committed)
 
   fetch.mock.mockImplementation(async (url, init) => init.method === 'POST'
     ? Response.json({ detail: 'revision_conflict' }, { status: 409 })
     : Response.json({ detail: 'revision_not_found' }, { status: 404 }))
-  await assert.rejects(reviseMemory('csrf', current, 'Edited', revisionId), error => error.detail === 'revision_conflict')
+  await assert.rejects(reviseMemory('csrf', current, content, revisionId), error => error.detail === 'revision_conflict')
   calls.length = 0
   fetch.mock.mockImplementation(async (url, init) => { calls.push(init.method); return Response.json({ detail: 'unauthorized' }, { status: 401 }) })
-  await assert.rejects(reviseMemory('csrf', current, 'Edited', revisionId), requiresLogin)
+  await assert.rejects(reviseMemory('csrf', current, content, revisionId), requiresLogin)
   assert.deepEqual(calls, ['POST'])
   fetch.mock.mockImplementation(async () => Response.json(revisionOf(revisionId, 0, 'Different'), { status: 201 }))
-  await assert.rejects(reviseMemory('csrf', current, 'Edited', revisionId), /acknowledgement/)
+  await assert.rejects(reviseMemory('csrf', current, content, revisionId), /acknowledgement/)
+  fetch.mock.mockImplementation(async (_url, init) => init.method === 'POST'
+    ? new Response(null, { status: 502 }) : Response.json(committed))
+  assert.deepEqual(await reviseMemory('csrf', current, content, revisionId), committed)
+  fetch.mock.mockImplementation(async (_url, init) => new Response(null, { status: init.method === 'POST' ? 502 : 401 }))
+  await assert.rejects(reviseMemory('csrf', current, content, revisionId), requiresLogin)
+})
+
+test('journal views share the source row and use only the accepted head for refined content', () => {
+  const revision = { ...revisionOf(crypto.randomUUID(), 0, null), kind: 'accepted', provenance: 'owner_acceptance' }
+  const synced = { kind: 'synced', record: record(original, { original_note: 'Original note', current_revision: revision, version: 1 }) }
+  assert.deepEqual(journalContent(synced, 'original'), { text: original.original_text, note: 'Original note', revision: null })
+  assert.deepEqual(journalContent(synced, 'refined'), { text: original.original_text, note: null, revision })
+  const media = { kind: 'synced', record: record(original, { original_text: null, original_note: null, current_revision: null }) }
+  assert.deepEqual(journalContent(media, 'refined'), { text: '', note: null, revision: null })
+  const local = { kind: 'local', row: { owner: 'synthetic', memory: { ...original, initial_review: { text: 'Unsent review' } } } }
+  assert.deepEqual(journalContent(local, 'refined'), journalContent(local, 'original'))
 })
 
 test('terminal reasons stop only definitive rejections and keep auth and transient failures retryable', () => {

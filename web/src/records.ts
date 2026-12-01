@@ -1,6 +1,6 @@
 import { ApiError, request, requiresLogin } from './api.ts'
 import {
-  UUID, assetLabels, currentNote, journalDay, matchesOriginal, methods, sources,
+  UUID, assetLabels, journalDay, matchesOriginal, methods, sources,
   type AssetMetadata, type MemoryCreate, type MemoryRecord, type Revision,
 } from './memories.ts'
 
@@ -108,28 +108,33 @@ export async function readRevision(csrf: string, memoryId: string, revisionId: s
   return revision(await response.json())
 }
 
-/**
- * Writes a complete manual display snapshot at the current version and carries the current note forward.
- * After a lost or unverifiable reply, the revision is read back by its own ID before reporting failure.
- */
-export async function reviseMemory(csrf: string, item: MemoryRecord, text: string, revisionId: string): Promise<MemoryRecord> {
-  const note = currentNote(item)
-  let result: Revision
+export type RevisionContent = Pick<Revision, 'text' | 'note'>
+
+/** Writes a complete snapshot. Reconcile an ambiguous reply by its fixed revision ID. */
+export async function reviseMemory(csrf: string, item: MemoryRecord, content: RevisionContent, revisionId: string): Promise<Revision> {
+  const verify = (result: Revision) => {
+    if (result.id !== revisionId || result.kind !== 'manual' || result.provenance !== 'owner_manual'
+      || result.text !== content.text || result.note !== content.note
+      || result.source_revision_id !== (item.current_revision?.id ?? null)
+      || result.input_version !== item.version || result.result_version !== item.version + 1) {
+      throw new Error('Unrecognized revision acknowledgement')
+    }
+    return result
+  }
   try {
     const response = await request(`/memories/${item.id}/revisions`, 'POST', csrf,
-      { id: revisionId, expected_version: item.version, text, ...(note === null ? {} : { note }) })
-    result = revision(await response.json())
+      { id: revisionId, expected_version: item.version, ...content })
     if (response.status !== 201) throw new Error('Invalid revision response')
+    return verify(revision(await response.json()))
   } catch (error) {
-    const maybeCommitted = !(error instanceof ApiError) || (error.status === 409 && error.detail === 'revision_conflict')
+    const maybeCommitted = !(error instanceof ApiError) || error.status >= 500 || error.status === 408
+      || (error.status === 409 && error.detail === 'revision_conflict')
     if (requiresLogin(error) || !maybeCommitted) throw error
-    try { result = await readRevision(csrf, item.id, revisionId) } catch { throw error }
+    let saved: Revision
+    try { saved = await readRevision(csrf, item.id, revisionId) }
+    catch (readError) { throw requiresLogin(readError) ? readError : error }
+    return verify(saved)
   }
-  if (result.id !== revisionId || result.text !== text || result.note !== note
-    || result.input_version !== item.version || result.result_version !== item.version + 1) {
-    throw new Error('Unrecognized revision acknowledgement')
-  }
-  return { ...item, version: result.result_version, current_revision: result }
 }
 
 export async function deleteMemory(csrf: string, memoryId: string) {
