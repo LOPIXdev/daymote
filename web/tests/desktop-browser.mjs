@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { reviewConfirmation, reviewDenseDay, reviewMixedDay, verifyWorkerFallback } from './responsive-browser.mjs'
 
 const fixture = name => readFile(new URL('../../backend/tests/fixtures/sp34/' + name, import.meta.url))
 
-export async function verifyDesktop(context, origin, credential, root) {
+export async function verifyDesktop(context, origin, credential, root, phoneHeaders) {
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
   const endpoint = origin + '/api/v1/memories'
@@ -66,16 +66,6 @@ export async function verifyDesktop(context, origin, credential, root) {
     assert.equal(response.headers()['cache-control'], 'no-store')
     assert.deepEqual(await response.body(), bytes)
     assert.equal(memory.assets[0].sha256, createHash('sha256').update(bytes).digest('hex'))
-  }
-  async function shot(name, width) {
-    await page.setViewportSize({ width, height: 1060 })
-    await page.evaluate(() => window.scrollTo(0, 0))
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
-    const capture = await link('Capture').boundingBox()
-    assert.ok(capture && capture.height >= 44 && capture.x + capture.width <= width)
-    const player = await page.locator('.journal-cards video').boundingBox()
-    assert.ok(player && player.width >= 260 && player.x + player.width <= width, 'Video controls need a usable width')
-    await page.screenshot({ path: join(root, 'web', 'build', 'sp5.3', name + '.png'), fullPage: true, animations: 'disabled' })
   }
 
   try {
@@ -237,11 +227,15 @@ export async function verifyDesktop(context, origin, credential, root) {
     assert.equal((await page.request.get(content(video), { headers: { ...headers, Range: 'bytes=999999-' } })).status(), 416)
     assert.equal((await page.request.get(content(video))).status(), 403)
     assert.equal((await fetch(content(video))).status, 401)
-    const screenshots = join(root, 'web', 'build', 'sp5.3')
-    await mkdir(screenshots, { recursive: true })
-    await shot('mixed-day-desktop', 1440)
-    await shot('mixed-day-mobile', 390)
+    await reviewMixedDay(page, root)
     console.log('PASS mobile file picker, local audio preview cleanup, mixed-day chronological originals, on-demand non-autoplay native players, worker cookie/CSRF range requests, decoded video frame, seek and exact 206/416 behavior.')
+    await reviewDenseDay(page, endpoint, phoneHeaders, day)
+    for (const [memory, bytes] of [[image, photo], [audio, audioBytes], [video, videoBytes]]) {
+      const response = await fetch(content(memory), { headers: phoneHeaders })
+      assert.equal(response.status, 200)
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
+    }
+    console.log('PASS 360/390/768/1024/1440 px mixed-day controls, keyboard skip, reduced motion, 16-entry multilingual day order and independent phone credential readback of web originals.')
 
     const detachedPlayer = await videoPlayer.elementHandle()
     await card(image.id).getByRole('link', { name: 'Open entry' }).click()
@@ -259,9 +253,14 @@ export async function verifyDesktop(context, origin, credential, root) {
     assert.equal(download.suggestedFilename(), 'screenshot.png')
     assert.deepEqual(await readFile(await download.path()), photo)
     await download.delete()
+    await reviewConfirmation(page, context, root)
+    console.log('PASS mobile safe-area insets, fitting delete dialog, initial Cancel focus, keyboard navigation, Escape and trigger focus restoration.')
     await button('Delete entry').click()
     await button('Delete permanently').click()
     await page.getByText('This entry is no longer in your journal.', { exact: true }).waitFor()
+    const back = link('Back to journal')
+    assert.equal(await back.getAttribute('href'), '#archive/' + day)
+    assert.equal(await back.evaluate(node => node === document.activeElement), true)
     assert.equal((await page.request.get(content(image), { headers: { 'X-CSRF-Token': await csrf() } })).status(), 404)
     await archive()
     await card(video.id).getByRole('link', { name: 'Open entry' }).click()
@@ -278,6 +277,7 @@ export async function verifyDesktop(context, origin, credential, root) {
     assert.equal(cachedOriginals, false)
     assert.deepEqual(errors, [])
     console.log('PASS authenticated original download, original read error/retry, confirmed deletion with 404, player release, stale-session media lock and shell-only caches.')
+    await verifyWorkerFallback(origin, credential, video.id, videoBytes)
   } finally {
     context.off('request', observeNative)
     await context.setOffline(false)

@@ -178,6 +178,8 @@ try {
   await mkdir(screenshots, { recursive: true })
 
   // 1. A queue written by the pre-SP2.4 client converts once, replays safely and never crosses owners.
+  await page.goto(origin + '/__daymote_media_test')
+  await page.evaluate(() => caches.open('daymote-shell-retired-fixture').then(() => undefined))
   await page.goto(origin)
   for (const width of [1440, 390]) await layout(width)
   await page.getByLabel('Owner credential').fill('incorrect')
@@ -273,6 +275,13 @@ try {
   const cdp = await context.newCDPSession(page)
   assert.deepEqual((await cdp.send('Page.getAppManifest')).errors, [])
   assert.deepEqual((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors, [])
+  const worker = await readFile(join(root, 'web', 'dist', 'sw.js'), 'utf8')
+  const cacheVersion = /^const CACHE = "(daymote-shell-[0-9a-f]{16})"/m.exec(worker)?.[1]
+  assert.ok(cacheVersion)
+  assert.deepEqual(await page.evaluate(async () => (await caches.keys()).filter(key => key.startsWith('daymote-shell-'))), [cacheVersion])
+  const manifest = await page.evaluate(() => fetch('/manifest.webmanifest').then(response => response.json()))
+  assert.deepEqual([manifest.id, manifest.start_url, manifest.scope, manifest.display], ['/daymote', '/', '/', 'standalone'])
+  console.log('PASS production PWA manifest identity, installability and replacement of a retired shell cache with the versioned build.')
   for (const width of [320, 390, 1440]) await layout(width)
   await link('Capture').click()
   await editor.fill(raw)
@@ -698,7 +707,7 @@ try {
   console.log('PASS configured journal zone, midnight rollover, pre-midnight capture with late acknowledgement, scoped day queries and no uncaught page errors.')
 
   await verifyCapture(context, origin, rotated)
-  await verifyDesktop(context, origin, rotated, root)
+  await verifyDesktop(context, origin, rotated, root, phoneHeaders)
   await verifyMedia(context, origin, rotated)
 } catch (error) {
   testFailure = error

@@ -189,6 +189,7 @@ export async function verifyCapture(context, origin, credential) {
     })
     await context.setOffline(false)
     await deadline(uploadSeen, 'Media did not start uploading on reconnect')
+    await page.getByRole('progressbar', { name: 'Current media upload' }).waitFor()
     await link('Settings').click()
     const job = page.locator('.media-job[data-id="' + saved.id + '"]')
     const progress = job.getByRole('progressbar', { name: 'Uploaded bytes' })

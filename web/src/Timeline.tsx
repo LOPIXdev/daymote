@@ -1,4 +1,6 @@
 import { useRef, useState } from 'react'
+import { errorMessage } from './api'
+import { ConfirmDialog } from './ConfirmDialog'
 import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources } from './memories'
 import { itemId, itemText, memoryOf, type TimelineItem } from './day'
 import { Icon } from './Icon'
@@ -61,14 +63,16 @@ export function EntryDetail({ item, zone, access, canDelete, remove, onError }: 
 }) {
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [dialogError, setDialogError] = useState('')
   const deleting = useRef(false)
   const text = itemText(item)
   async function confirmDelete() {
     if (!canDelete || deleting.current) return
     deleting.current = true
     setBusy(true)
+    setDialogError('')
     try { await remove(itemId(item)); setConfirm(false) }
-    catch (cause) { onError(cause) }
+    catch (cause) { setDialogError(errorMessage(cause)); onError(cause) }
     finally { deleting.current = false; setBusy(false) }
   }
   return <article className="panel entry" data-id={itemId(item)}>
@@ -85,11 +89,11 @@ export function EntryDetail({ item, zone, access, canDelete, remove, onError }: 
     <Original item={item} access={access} detail/>
     <div className="entry-actions">
       {text && <CopyText text={text} label="Copy original"/>}
-      {item.kind !== 'synced' ? <a className="control" href="#settings">Manage delivery</a> : confirm ? <>
-        <strong>Delete this journal entry and its originals?</strong>
-        <button className="danger" disabled={!canDelete || busy} onClick={confirmDelete}>Delete permanently</button>
-        <button disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
-      </> : <button className="destructive" disabled={!canDelete} onClick={() => setConfirm(true)}>Delete entry</button>}
+      {item.kind !== 'synced' ? <a className="control" href="#settings">Manage delivery</a> : <>
+        <button className="destructive" disabled={!canDelete} onClick={() => { setDialogError(''); setConfirm(true) }}>Delete entry</button>
+        {confirm && <ConfirmDialog title="Delete this entry?" description="This permanently removes the entry and its originals from the journal."
+          confirm="Delete permanently" busy={busy} disabled={!canDelete} error={dialogError} onConfirm={confirmDelete} onCancel={() => setConfirm(false)}/>}
+      </>}
     </div>
   </article>
 }

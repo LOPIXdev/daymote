@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { errorMessage, requiresLogin } from './api'
 import { Capture } from './Capture'
+import { ConfirmDialog } from './ConfirmDialog'
 import { dayItems, itemText, itemTime, matchesQueuedMedia, type TimelineItem } from './day'
-import { MediaDelivery } from './MediaDelivery'
+import { MediaDelivery, mediaStatusLabel } from './MediaDelivery'
 import { dayLabel, journalDay, matchesOriginal, shiftDay, type MemoryRecord } from './memories'
 import { archiveLink, calendarDay, type Route } from './navigation'
 import { deleteMemory } from './records'
@@ -21,6 +22,8 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   const [entryError, setEntryError] = useState('')
   const [confirmSignOut, setConfirmSignOut] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
+  const back = useRef<HTMLAnchorElement>(null)
+  const lastEntryDay = useRef<{ id: string, day: string } | undefined>(undefined)
   const active = useCallback(() => readSession()?.generation === session.generation, [session])
   const playback = usePlaybackAccess(session, active, expire)
   const journal = useJournal(route, session, online, active, expire)
@@ -54,7 +57,15 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
     ? { kind: 'local', row: localDetail } : queuedMedia && (!entry || matchesQueuedMedia(entry, queuedMedia))
       ? { kind: 'media', job: queuedMedia } : entry ? { kind: 'synced', record: entry } : undefined
   const detailTime = detail ? itemTime(detail) : ''
-  const detailDay = Number.isFinite(Date.parse(detailTime)) ? journalDay(detailTime, zone) : today
+  if (entryId && Number.isFinite(Date.parse(detailTime))) lastEntryDay.current = { id: entryId, day: journalDay(detailTime, zone) }
+  const detailDay = lastEntryDay.current?.id === entryId ? lastEntryDay.current?.day ?? today : today
+  const entryMissing = route.kind === 'entry' && status === 'missing' && !detail
+  useEffect(() => { if (entryMissing) back.current?.focus({ preventScroll: true }) }, [entryMissing])
+  const upload = media.jobs.find(job => job.state === 'uploading')
+  const progress = upload?.assets.find(asset => asset.state === 'uploading')
+  const mediaStates = [...new Set(media.jobs.map(mediaStatusLabel))].join(' · ')
+  const previousDay = day && day > '0001-01-01' ? shiftDay(day, -1) : undefined
+  const nextDay = day && day < today ? shiftDay(day, 1) : undefined
 
   function retryAll() {
     setDeliveryError('')
@@ -84,7 +95,8 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
         {pending.length > 0 && <p role="status">{pending.length} {pending.length === 1 ? 'entry' : 'entries'} saved on this device
           {pending.some(row => row.blocked) ? ' · Needs attention' : ' · Pending'}</p>}
         {quarantined.length > 0 && <p role="status">Unreadable copies from an earlier version are kept on this device.</p>}
-        {media.jobs.length > 0 && <p role="status">{media.jobs.length} {media.jobs.length === 1 ? 'media entry queued' : 'media entries queued'} on this device</p>}
+        {media.jobs.length > 0 && <p role="status">{media.jobs.length} {media.jobs.length === 1 ? 'media entry queued' : 'media entries queued'} on this device · {mediaStates}</p>}
+        {route.kind !== 'settings' && progress && <progress className="delivery-progress" aria-label="Current media upload" max={progress.total} value={progress.sent ?? undefined}/>}
         {deliveryError && <p role="alert">{deliveryError}</p>}
       </div>
       {route.kind !== 'settings' && <a className="control" href="#settings">Manage delivery</a>}
@@ -92,9 +104,10 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
 
     <Capture visible={route.kind === 'capture'} save={accept} delivery={delivery} transfer={media.transfer} active={active}/>
 
-    {day && <section aria-labelledby="journal-date">
+    {day && <section aria-labelledby="journal-heading journal-date">
       <div className="section-head">
-        <div><h2 id="journal-date" aria-live="polite"><time dateTime={day}>{dayLabel(day)}</time></h2>
+        <div><h2 id="journal-heading">Original Timeline</h2>
+          <p id="journal-date" aria-live="polite"><time dateTime={day}>{dayLabel(day)}</time></p>
           <span>{zone}{journal.provisionalZone ? ' · provisional journal zone' : ''}</span></div>
         <button className="outlined" disabled={!online} onClick={refresh}>Refresh</button>
       </div>
@@ -103,10 +116,10 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
           const date = event.currentTarget.value
           if (calendarDay(date) && date <= today) location.hash = archiveLink(date)
         }}/></label>
-        {day > '0001-01-01' ? <a className="control outlined" href={archiveLink(shiftDay(day, -1))}>Previous day</a>
-          : <button className="outlined" disabled>Previous day</button>}
-        {day < today ? <a className="control outlined" href={archiveLink(shiftDay(day, 1))}>Next day</a>
-          : <button className="outlined" disabled>Next day</button>}
+        <a className="control outlined" href={archiveLink(previousDay ?? day)} aria-disabled={!previousDay || undefined}
+          onClick={event => { if (!previousDay) event.preventDefault() }}>Previous day</a>
+        <a className="control outlined" href={archiveLink(nextDay ?? day)} aria-disabled={!nextDay || undefined}
+          onClick={event => { if (!nextDay) event.preventDefault() }}>Next day</a>
       </div>}
       {!online && <p role="status">{records ? 'Offline. Showing the last loaded copy of this day.' : 'Offline. Only entries pending on this device are available for this day.'}</p>}
       {online && status === 'loading' && <p role="status">Loading this day…</p>}
@@ -122,13 +135,13 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
 
     {route.kind === 'entry' && <>
       <div className="section-head">
-        <a className="control outlined" href={detailDay === today ? '#today' : archiveLink(detailDay)}>Back to journal</a>
+        <a ref={back} className="control outlined" href={detailDay === today ? '#today' : archiveLink(detailDay)}>Back to journal</a>
         <button className="outlined" disabled={!online} onClick={refresh}>Refresh</button>
       </div>
       {!online && <p role="status">{entry ? 'Offline. Showing the last loaded copy of this entry.' : 'Offline. Reconnect to check the server for this entry.'}</p>}
       {online && status === 'loading' && <p role="status">Loading entry…</p>}
       {online && status === 'error' && <p role="alert">Could not load this entry.{entry ? ' Showing the last loaded copy.' : ' Select Refresh to try again.'}</p>}
-      {online && status === 'missing' && !detail && <p role="status">This entry is no longer in your journal.</p>}
+      {online && entryMissing && <p role="status">This entry is no longer in your journal.</p>}
       {entryError && <p role="alert">{entryError}</p>}
       {detail && <EntryDetail key={route.id} item={detail} zone={zone} access={playback} canDelete={online && status === 'ready'} remove={remove} onError={cause => {
         if (!active()) return
@@ -147,10 +160,9 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       </section>
       <MediaDelivery jobs={media.jobs} lastSynced={media.lastSynced} ready={media.ready} online={online} zone={zone} transfer={media.transfer}/>
       <section className="panel settings-panel" aria-labelledby="session"><h2 id="session">Owner session</h2>
-        {confirmSignOut ? <div className="entry-actions">
-          <p>Sign out of this workspace? Pending entries stay on this device. Unsent drafts are cleared.</p>
-          <button className="primary" onClick={signOut}>Confirm sign out</button><button onClick={() => setConfirmSignOut(false)}>Stay signed in</button>
-        </div> : <button className="outlined" onClick={() => setConfirmSignOut(true)}>Sign out</button>}
+        <button className="outlined" onClick={() => setConfirmSignOut(true)}>Sign out</button>
+        {confirmSignOut && <ConfirmDialog title="Sign out of this workspace?" description="Pending entries stay on this device. Unsent drafts are cleared."
+          confirm="Confirm sign out" cancel="Stay signed in" onConfirm={signOut} onCancel={() => setConfirmSignOut(false)}/>}
       </section>
       <details className="help"><summary>Installation and offline capture</summary>
         <p>Open Daymote online once on HTTPS or localhost and use your browser’s install option. On iPhone, use Safari’s Share menu and choose Add to Home Screen.</p>

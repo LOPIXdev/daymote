@@ -8,7 +8,7 @@ export function mediaStatusLabel(status: MediaStatus) {
     case 'pending': return 'Pending'
     case 'uploading': return status.assets.every(asset => asset.state === 'uploaded') ? 'Verifying originals' : 'Uploading'
     case 'retryable': return 'Retry needed'
-    case 'blocked': return 'Needs attention'
+    case 'blocked': return 'Blocked'
     case 'auth_paused': return 'Sign-in required'
     case 'cancelled': return 'Paused'
     case 'synced': return 'Synced'

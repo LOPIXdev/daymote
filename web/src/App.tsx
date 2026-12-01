@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { logout, requiresLogin, type Login } from './api'
 import { Icon, Mark } from './Icon'
 import { readRoute } from './navigation'
@@ -13,6 +13,8 @@ export function App() {
   const [busy, setBusy] = useState(false)
   const [shellMessage, setShellMessage] = useState('')
   const [online, setOnline] = useState(navigator.onLine)
+  const main = useRef<HTMLElement>(null)
+  const privateHeading = useRef<HTMLHeadingElement>(null)
 
   const lock = useCallback(() => {
     setSession(null)
@@ -27,6 +29,7 @@ export function App() {
   }, [lock, session])
 
   useEffect(() => session ? watchSession(session, expire) : undefined, [session, expire])
+  useEffect(() => { if (!session) privateHeading.current?.focus({ preventScroll: true }) }, [session])
   useEffect(() => {
     const navigate = () => setRoute(readRoute())
     const update = () => setOnline(navigator.onLine)
@@ -65,6 +68,7 @@ export function App() {
   }
 
   return <div className="app">
+    <button className="skip-content" onClick={() => main.current?.querySelector('h1')?.focus()}>Skip to content</button>
     <header><div className="mast">
       <span className="brand"><Mark />Daymote</span>
       {session ? <>
@@ -78,12 +82,12 @@ export function App() {
         </nav>
       </> : <span className="account"><Icon name="lock"/>Private workspace</span>}
     </div></header>
-    <main>
+    <main ref={main}>
       <div className="date-line"><span className={'connection ' + (online ? '' : 'offline')} role="status">{online ? 'Online' : 'Offline'}</span></div>
       {notice && <p role="alert">{notice}</p>}
       {session ? <Workspace key={session.generation} session={session} online={online} route={route} expire={expire}
         signOut={signOut} shellMessage={shellMessage}/>
-        : <><h1>Private journal</h1>{busy ? <p role="status">Signing out…</p> : <SignIn onLogin={connect}/>}</>}
+        : <><h1 ref={privateHeading} tabIndex={-1}>Private journal</h1>{busy ? <p role="status">Signing out…</p> : <SignIn onLogin={connect}/>}</>}
     </main>
   </div>
 }

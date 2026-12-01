@@ -95,6 +95,12 @@ Authorized ready cards display the original photo near the viewport and offer on
 
 Audio and video playback requires the production service worker to control the page. Opening a player first rechecks the authenticated entry and its attachment metadata, including when the browser has buffered that URL before. The worker handles only same-origin native audio or video requests to the original-content route. For each request it asks the originating window to authorize the exact mounted asset. The window replies only for its active session generation. The worker sends the existing cookie and CSRF header to the API, forwards the browser's range unchanged, and streams the response directly. Grants are transient and no URL carries a credential. The worker does not cache media or private API responses. Navigation, player close and workspace lock remove the player source and release local object URLs. Entry detail's authenticated download remains available in a session if the service worker or native codec is unavailable.
 
+### Responsive web workspace (SP5.4)
+
+Today and Archive label the Original Timeline and keep the selected date visible. Keyboard users can skip the navigation to the page heading. Archive date controls keep their focus at the range boundaries. The confirmed delete flow first focuses Cancel, restores focus to the trigger on Escape or Cancel, and returns focus to the journal link for the viewed day after success. The owner sign-out dialog uses the same confirmation controls. Settings gives per-item delivery details. Capture and the journal show the active media upload and queued states, with determinate progress only when bytes are known. A terminal media rejection is Blocked, consistent with the phone's media delivery state.
+
+Standalone install identity and shell-only caching continue to use the production manifest and versioned worker. With workers blocked, the online application still opens authenticated entry routes and offers an authorized original download. Streaming and offline reopening depend on an active service worker. [SP5 handoff](handoffs/SP5_HANDOFF.md)
+
 ## Legacy queue migration
 
 Clients built before SP2.4 queued the inherited payload `{id, raw_text, text?, captured_at, source, input_type}`. The conversion is defined once in [`docs/contracts/legacy-queue-conversion.json`](contracts/legacy-queue-conversion.json), which the backend, web and Kotlin tests all load.

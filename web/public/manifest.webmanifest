@@ -2,7 +2,7 @@
   "id": "/daymote",
   "name": "Daymote · Thought capture",
   "short_name": "Daymote",
-  "description": "Quick private thought capture and inbox.",
+  "description": "Quick capture and a private journal.",
   "lang": "en",
   "start_url": "/",
   "scope": "/",
