@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import os
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from base64 import urlsafe_b64decode
 from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -304,39 +306,47 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(len(client.get(CAPTURES, headers=self.device_headers).json()), 1)
 
     def test_least_privilege_and_private_replay(self) -> None:
-        item = capture()
-        url = f"{CAPTURES}/{item['id']}"
         with TestClient(app) as client:
-            _, token = self.provision("capture")
-            limited = bearer(token)
             owner_headers = session_headers(self.login(client))
-            enrolled = client.get(ENROLLMENT, headers=limited)
-            self.assertEqual(enrolled.json(), {"owner_id": self.storage.owner_id(), "role": "capture"})
-            self.assertEqual(enrolled.headers["cache-control"], "no-store")
             self.assertEqual(client.get(ENROLLMENT, headers=owner_headers).status_code, 401)
-            created = client.post(CAPTURES, json=item, headers=limited)
-            self.assertEqual(created.status_code, 201)
-            receipt = created.json()
-            self.assertEqual(set(receipt), {"id", "captured_at", "received_at"})
-            self.assertEqual(receipt["id"], item["id"])
-            for response in (
-                client.get(CAPTURES, headers=limited),
-                client.patch(url, json={"text": "denied"}, headers=limited),
-                client.delete(url, headers=limited),
-                client.delete(url, headers=self.device_headers),
-            ):
-                self.assertEqual(response.status_code, 403)
-                self.assertEqual(response.json(), {"detail": "insufficient_scope"})
-                self.assertEqual(response.headers["cache-control"], "no-store")
-            self.assertEqual(client.patch(url, json={"text": "private edit"}, headers=self.device_headers).status_code, 200)
-            replay = client.post(CAPTURES, json=item, headers=limited)
-            self.assertEqual((replay.status_code, replay.json()), (200, receipt))
-            conflict = client.post(CAPTURES, json={**item, "raw_text": "incorrect"}, headers=limited)
-            self.assertEqual(conflict.status_code, 409)
-            self.assertEqual(client.delete(url, headers=owner_headers).status_code, 204)
-            deleted = client.post(CAPTURES, json=item, headers=limited)
-            self.assertEqual((deleted.status_code, deleted.json()), (409, {"detail": "capture_id_conflict"}))
-            self.assertEqual(conflict.json(), deleted.json())
+            for source in ("wear", "ios_shortcut"):
+                with self.subTest(source=source):
+                    _, token = self.provision("capture")
+                    limited = bearer(token)
+                    item = capture(source=source)
+                    url = f"{CAPTURES}/{item['id']}"
+                    enrolled = client.get(ENROLLMENT, headers=limited)
+                    self.assertEqual(enrolled.json(), {"owner_id": self.storage.owner_id(), "role": "capture"})
+                    self.assertEqual(enrolled.headers["cache-control"], "no-store")
+                    created = client.post(CAPTURES, json=item, headers=limited)
+                    self.assertEqual(created.status_code, 201)
+                    for response in (
+                        client.get(CAPTURES, headers=limited),
+                        client.patch(url, json={"text": "denied"}, headers=limited),
+                        client.delete(url, headers=limited),
+                        client.delete(url, headers=self.device_headers),
+                    ):
+                        self.assertEqual(response.status_code, 403)
+                        self.assertEqual(response.json(), {"detail": "insufficient_scope"})
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                    edited = client.patch(url, json={"text": "Private display edit"}, headers=self.device_headers)
+                    self.assertEqual(edited.status_code, 200)
+                    self.assertEqual(edited.json()["text"], "Private display edit")
+                    self.assertEqual(edited.json()["raw_text"], item["raw_text"])
+                    receipt = {key: edited.json()[key] for key in ("id", "captured_at", "received_at")}
+                    self.assertEqual(receipt["id"], item["id"])
+                    self.assertEqual(created.json(), receipt)
+                    replay = client.post(CAPTURES, json=item, headers=limited)
+                    self.assertEqual((replay.status_code, replay.json()), (200, receipt))
+                    conflict = client.post(CAPTURES, json={**item, "raw_text": "Different payload"}, headers=limited)
+                    self.assertEqual(client.delete(url, headers=owner_headers).status_code, 204)
+                    deleted = client.post(CAPTURES, json=item, headers=limited)
+                    self.assertEqual(conflict.content, deleted.content)
+                    for response in (conflict, deleted):
+                        self.assertEqual((response.status_code, response.json()), (409, {"detail": "capture_id_conflict"}))
+                    for response in (created, replay, conflict, deleted):
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertEqual(client.get(CAPTURES, headers=owner_headers).json(), [])
 
     def test_invalid_expired_revoked_and_foreign_tokens_fail_independently(self) -> None:
         other = Storage(self.db_path.with_name("other.sqlite3"))
@@ -398,6 +408,16 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(issued.returncode, 0)
         values = json.loads(issued.stdout)
         token, device_id = values["token"], values["id"]
+        raw_token = token.encode("ascii")
+        secret = raw_token.rsplit(b".", 1)[1]
+        self.assertEqual(len(urlsafe_b64decode(secret + b"=")), 32)
+        expected_digest = hmac.digest(b"daymote-device-v1", raw_token, "sha256")
+        with closing(sqlite3.connect(self.db_path)) as db:
+            digest, kind = db.execute(
+                "SELECT token_hash, typeof(token_hash) FROM devices WHERE id = ?", (device_id,)
+            ).fetchone()
+        self.assertEqual(kind, "blob")
+        self.assertTrue(digest == expected_digest, "Stored credential is not the expected digest")
         listed = command("list-devices")
         self.assertEqual(listed.returncode, 0)
         self.assertEqual(json.loads(listed.stdout), [{
@@ -409,27 +429,40 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(revoked.returncode, 0)
             self.assertEqual(client.get(ENROLLMENT, headers=bearer(token)).status_code, 401)
             self.assertEqual(command("revoke-device", uuid4().hex).returncode, 2)
-        self.assertFalse(token.encode() in self.db_path.read_bytes(), "Plaintext device credential in database")
-        self.assertFalse(any(token in output for output in (listed.stdout, issued.stderr, revoked.stdout, revoked.stderr)),
-                         "Device credential in unexpected administrative output")
+        for path in self.db_path.parent.glob(self.db_path.name + "*"):
+            stored = path.read_bytes()
+            self.assertFalse(raw_token in stored or secret in stored, "Plaintext device credential in SQLite files")
+        outputs = (listed.stdout, listed.stderr, issued.stderr, revoked.stdout, revoked.stderr)
+        self.assertFalse(any(secret.decode("ascii") in output for output in outputs),
+                         "Device secret in unexpected administrative output")
 
     def test_auth_failures_do_not_log_submitted_secrets_or_capture_text(self) -> None:
         captured = StringIO()
         logger = logging.getLogger()
         handler = logging.StreamHandler(captured)
+        self.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(logging.DEBUG)
         logger.addHandler(handler)
         self.addCleanup(logger.removeHandler, handler)
         private_text = secrets.token_urlsafe(32)
         with TestClient(app) as client:
             _, token = self.provision("capture")
+            headers = bearer(token)
+            item = capture(source="wear")
+            accepted = (
+                client.get(ENROLLMENT, headers=headers),
+                client.post(CAPTURES, json=item, headers=headers),
+                client.post(CAPTURES, json=item, headers=headers),
+            )
             denied = (
                 client.post(LOGIN, json={"credential": [self.owner]}, headers={"Origin": ORIGIN}),
                 client.post(CAPTURES, json=capture(raw_text=private_text), headers=bearer(token + "!")),
                 client.patch(f"{CAPTURES}/{uuid4()}", json={"text": private_text}, headers=bearer(token)),
             )
-        self.assertEqual([response.status_code for response in denied], [422, 401, 403])
-        output = captured.getvalue() + "".join(response.text for response in denied)
-        self.assertFalse(any(value in output for value in (self.owner, token, private_text)), "Private value disclosed")
+        self.assertEqual([response.status_code for response in accepted + denied], [200, 201, 200, 422, 401, 403])
+        output = captured.getvalue() + "".join(response.text + str(response.headers) for response in accepted + denied)
+        secret = token.rsplit(".", 1)[1]
+        self.assertFalse(any(value in output for value in (self.owner, token, secret, private_text)), "Private value disclosed")
 
     def test_explicit_sp1_migration_preserves_rows_and_discards_legacy_sessions(self) -> None:
         item, deleted = capture(), capture()
@@ -491,7 +524,7 @@ class ApiTest(unittest.TestCase):
                 serve.assert_not_called()
                 self.assertEqual(stdout.getvalue(), "")
 
-        stdout = StringIO()
+        stdout, stderr = StringIO(), StringIO()
         disposable = None
 
         def inspect_lan(host, *, lan_debug):
@@ -512,8 +545,10 @@ class ApiTest(unittest.TestCase):
 
         args = ["backend.run", "--lan-debug", "192.168.56.7", "--lan-provision", "capture"]
         with patch.dict(os.environ), patch.object(sys, "argv", args), patch("backend.run.serve", side_effect=inspect_lan):
-            with redirect_stdout(stdout), redirect_stderr(StringIO()):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
                 run_api()
+        secret = json.loads(stdout.getvalue())["token"].rsplit(".", 1)[1]
+        self.assertFalse(secret in stderr.getvalue(), "Device secret in debug stderr")
         self.assertIsNotNone(disposable)
         self.assertFalse(disposable.exists())
         self.assertFalse(self.db_path.exists())
