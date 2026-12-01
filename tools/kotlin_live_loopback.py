@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,8 @@ def main(gradle_command: list[str]) -> int:
             exchange.mkdir()
             original = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 800
             (exchange / "photo.png").write_bytes(original)
+            shutil.copyfile(ROOT / "backend/tests/fixtures/sp34/photo.png", exchange / "camera.png")
+            shutil.copyfile(ROOT / "android/mobile/src/androidTest/assets/tone.m4a", exchange / "tone.m4a")
             (exchange / "input.json").write_text(json.dumps({
                 "api": base + "/api/v1", "phone_token": phone_token, "capture_token": capture_token, "day": DAY,
                 "web_memory": web_memory, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
@@ -146,6 +149,50 @@ def main(gradle_command: list[str]) -> int:
                 retrieved = response.read()
             assert retrieved == original
             assert hashlib.sha256(retrieved).hexdigest() == media["sha256"]
+            phone_media = json.loads((exchange / "phone-media-output.json").read_text(encoding="utf-8"))
+            for entry in phone_media:
+                memory_id, asset_id, original_name = (entry[key] for key in ("memory_id", "asset_id", "fixture"))
+                row = rows[memory_id]
+                assert row["original_text"] is None and row["original_transcript"] is None
+                if original_name == "tone.m4a":
+                    assert row["capture_method"] == "audio_recording" and row["original_audio_asset_id"] == asset_id
+                else:
+                    assert row["capture_method"] == "media_import" and row["original_note"] == "Synthetic camera note"
+                path = f"/api/v1/memories/{memory_id}/assets/{asset_id}/content"
+                with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
+                    assert response.read() == (exchange / original_name).read_bytes()
+            print("PASS phone photo and AAC/MP4 originals with owner byte equality.")
+            native_file = exchange / "native-media-output.json"
+            if not native_file.is_file():
+                print("FAIL phone capture-to-outbox chain did not run. Include MediaCaptureLiveTest before "
+                      "MediaLiveLoopbackTest in the Gradle command.")
+                return 1
+            native_media = json.loads(native_file.read_text(encoding="utf-8"))
+            assert len(native_media) == 2, native_media
+            methods = set()
+            for entry in native_media:
+                status, _, row = call(base, "GET", f"/api/v1/memories/{entry['memory_id']}", owner)
+                assert status == 200, status
+                assert (row["state"], row["source"]) == ("ready", "android"), (row["state"], row["source"])
+                assert row["original_text"] is None and row["original_transcript"] is None
+                assert row["transcript_segments"] == []
+                if row["capture_method"] == "audio_recording":
+                    assert row["original_audio_asset_id"] == entry["asset_id"] and row["original_note"] is None
+                    fixture = exchange / "tone.m4a"
+                else:
+                    assert row["capture_method"] == "media_import" and row["original_note"] == "Synthetic camera note"
+                    assert row["original_audio_asset_id"] is None
+                    fixture = exchange / "camera.png"
+                methods.add(row["capture_method"])
+                assert Path(entry["handoff"]).read_bytes() == fixture.read_bytes()
+                path = f"/api/v1/memories/{entry['memory_id']}/assets/{entry['asset_id']}/content"
+                with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
+                    retrieved = response.read()
+                assert retrieved == fixture.read_bytes()
+                assert hashlib.sha256(retrieved).hexdigest() == entry["sha256"]
+            assert methods == {"audio_recording", "media_import"}, methods
+            print("PASS phone MediaCapture handed photo and audio drafts to the outbox contract; shared MediaFiles "
+                  "staging and drainMedia finalized both with owner byte equality.")
             print("PASS live loopback: Kotlin phone read the web entry, capture-only write reached the owner's day "
                   "without read access, and media streamed and finalized with byte-identical owner retrieval over "
                   "real HTTP, SQLite and private filesystem storage.")

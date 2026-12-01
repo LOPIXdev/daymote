@@ -76,7 +76,9 @@ internal class MobileWorkspace(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val beginDraft: () -> CaptureDraft = { CaptureDraft.begin() },
     private val today: (ZoneId) -> LocalDate = { LocalDate.now(it) },
+    mediaFactory: ((kotlinx.coroutines.CoroutineScope) -> MediaCapture)? = null,
 ) : ViewModel() {
+    val media = mediaFactory?.invoke(viewModelScope)
     private var connection by mutableStateOf<DeviceConnection?>(null)
     private var revisionAttempt: RevisionAttempt? = null
     private var queueObserver: Job? = null
@@ -129,12 +131,15 @@ internal class MobileWorkspace(
         private set
 
     init {
+        media?.onAuthorizationPaused = ::lockJournal
         work {
             storeAction("Could not read the saved connection. Enter it again.") {
                 val saved = withContext(io) { store.load() }
                 if (saved?.role == DeviceRole.PHONE) connect(saved)
                 else if (saved != null) settingsStatus = "Enter a phone device token."
             }
+            // Recover a persisted media review and any camera result even when no usable connection loads.
+            if (connection == null && connectionVersion == 0L) media?.bind(null)
         }
     }
 
@@ -160,7 +165,7 @@ internal class MobileWorkspace(
     }
 
     fun beginVoice(engine: SpeechEngine, language: SpeechLanguage): VoiceAttempt? {
-        if (busy || draftLocked || voice != null || !editor.canSpeak) return null
+        if (busy || draftLocked || voice != null || !editor.canSpeak || media?.ownsMicrophone == true) return null
         if (editor.segments.isEmpty()) resetDraft()
         val draft = editor.draft ?: beginDraft()
         return VoiceAttempt(++voiceRound, draft, engine, language).also {
@@ -292,6 +297,7 @@ internal class MobileWorkspace(
         offerSystemSpeech = false
         connectionVersion++
         connection = owner
+        media?.bind(owner)
         client = owner?.client()
         url = owner?.url
         edit = null
@@ -307,9 +313,13 @@ internal class MobileWorkspace(
         lastSynced = null
         lastSaved = null
         if (owner != null) queueObserver = viewModelScope.launch {
+            var observed = false
             outbox.observe(owner).catch { queueStatus = "Could not read pending entries." }.collect { snapshot ->
-                val newlyBlocked = pending.none { it.failure == QueueFailure.AUTH } &&
+                // A failure recorded before this connection was applied may belong to a replaced token. The journal read
+                // decides current access then; only a rejection observed under this connection locks the day.
+                val newlyBlocked = observed && pending.none { it.failure == QueueFailure.AUTH } &&
                     snapshot.pending.any { it.failure == QueueFailure.AUTH }
+                observed = true
                 pending = snapshot.pending
                 val newReceipt = snapshot.lastSynced != null && snapshot.lastSynced != lastSynced
                 if (newReceipt && snapshot.lastSynced == lastSaved) {

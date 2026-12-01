@@ -14,6 +14,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildFeatures {
@@ -28,6 +29,9 @@ android {
     sourceSets.named("test") {
         java.srcDir(rootProject.file("native/src/sharedTest/kotlin"))
     }
+    sourceSets.named("androidTest") {
+        assets.srcDir(rootProject.file("../backend/tests/fixtures/sp34"))
+    }
 }
 
 kotlin {
@@ -39,10 +43,15 @@ dependencies {
     implementation(project(":native"))
     implementation(platform(libs.compose.bom))
     implementation(libs.activity.compose)
+    implementation(libs.androidx.core.ktx)
     implementation(libs.compose.foundation)
     implementation(libs.compose.material3)
     testImplementation(libs.junit)
     testImplementation(libs.mockwebserver)
     testImplementation(libs.serialization.json)
     testImplementation(libs.coroutines.test)
+    androidTestImplementation(libs.android.test.runner)
+    androidTestImplementation(libs.junit)
+    androidTestImplementation(libs.serialization.json)
+    androidTestImplementation(libs.androidx.core.ktx)
 }

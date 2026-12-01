@@ -8,18 +8,28 @@ import dev.lopix.daymote.core.InitialReview
 import dev.lopix.daymote.core.MemoryRecord
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
+import dev.lopix.daymote.core.MemoryCreate
 import dev.lopix.daymote.nativecapture.FakeOutbox
+import dev.lopix.daymote.nativecapture.MediaFailure
+import dev.lopix.daymote.nativecapture.MediaInput
+import dev.lopix.daymote.nativecapture.MediaOutbox
+import dev.lopix.daymote.nativecapture.MediaProgress
+import dev.lopix.daymote.nativecapture.MediaSnapshot
+import dev.lopix.daymote.nativecapture.MediaState
 import dev.lopix.daymote.nativecapture.QueueFailure
 import dev.lopix.daymote.nativecapture.QueueSnapshot
 import dev.lopix.daymote.nativecapture.QueuedCapture
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -37,10 +47,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MobileWorkspaceTest {
+    @get:Rule val storage = TemporaryFolder()
     private val captureTime = Instant.parse("2026-11-29T11:06:05.123456Z")
     private val id = UUID.fromString("c7f359e1-f25a-4b84-b05e-3758271c90d3")
     private val ownerId = "a".repeat(32)
@@ -580,8 +593,122 @@ class MobileWorkspaceTest {
         assertTrue(validText(" a "))
     }
 
+    @Test
+    fun `stale media authorization from a replaced token neither locks a valid day nor crosses owners`() = runTest {
+        val media = ScopedMediaOutbox()
+        exercise(media = media.factory(storage.newFolder())) { model, server, _ ->
+            val url = server.url("/api/v1").toString()
+            val owner = DeviceConnection(url, token, true)
+            val paused = MediaProgress(UUID.randomUUID(), captureTime, MediaState.AUTH_PAUSED, emptyList(), MediaFailure.ACCESS)
+            server.enqueue(response(200, page(record())))
+            model.openJournal()
+            advanceUntilIdle()
+            assertEquals(id, model.records?.single()?.id)
+            // A rejection observed under the bound token locks the day.
+            media.flow(owner).value = MediaSnapshot(listOf(paused))
+            advanceUntilIdle()
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+            assertNull(model.records)
+
+            val replacement = token.substringBeforeLast('.') + "." + "y".repeat(43)
+            server.enqueue(response(200, page(record())))
+            model.saveConnection(url, replacement)
+            advanceUntilIdle()
+            assertNull(model.journalProblem)
+            assertEquals(id, model.records?.single()?.id)
+            assertEquals(listOf(paused), model.media!!.snapshot.jobs)
+
+            server.enqueue(response(200, page()))
+            model.saveConnection(url, foreignToken)
+            advanceUntilIdle()
+            assertTrue(model.media!!.snapshot.jobs.isEmpty())
+            server.enqueue(response(200, page(record())))
+            model.saveConnection(url, replacement)
+            advanceUntilIdle()
+            assertEquals(listOf(paused), model.media!!.snapshot.jobs)
+            assertNull(model.journalProblem)
+
+            media.flow(owner).value = MediaSnapshot(listOf(paused.copy(state = MediaState.UPLOADING, failure = null)))
+            advanceUntilIdle()
+            media.flow(owner).value = MediaSnapshot(listOf(paused))
+            advanceUntilIdle()
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+            assertNull(model.records)
+        }
+    }
+
+    @Test
+    fun `a valid replacement token restores Today while a stale text rejection stays recoverable`() = runTest {
+        exercise { model, server, outbox ->
+            val url = server.url("/api/v1").toString()
+            val owner = DeviceConnection(url, token, true)
+            val rejected = QueuedCapture(CaptureDraft(id, captureTime).text(CaptureSource.ANDROID, raw), QueueFailure.AUTH)
+            outbox.publish(owner, QueueSnapshot(listOf(rejected)))
+            advanceUntilIdle()
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+            server.enqueue(response(401))
+            model.openJournal()
+            advanceUntilIdle()
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+
+            server.enqueue(response(200, page(record())))
+            model.saveConnection(url, token.substringBeforeLast('.') + "." + "y".repeat(43))
+            advanceUntilIdle()
+            assertNull(model.journalProblem)
+            assertEquals(id, model.records?.single()?.id)
+            assertEquals(listOf(rejected), model.pending)
+        }
+    }
+
+    @Test
+    fun `an unreadable saved connection still recovers the media review and a pending camera result`() = runTest {
+        val root = storage.newFolder()
+        val drafts = MediaDraftStore(root)
+        val identity = CaptureDraft(UUID.randomUUID(), captureTime)
+        val asset = UUID.randomUUID()
+        val pending = MediaDraft(identity, asset, DeviceConnection("http://127.0.0.1:1/api/v1", token, true).scope,
+            CaptureMedium.PHOTO, MediaPhase.CAMERA)
+        drafts.create(pending)
+        drafts.source(pending).writeBytes(byteArrayOf(1, 2, 3))
+        val media = ScopedMediaOutbox()
+        exercise(media = media.factory(root, valid = "image/png"), failLoad = true) { model, server, _ ->
+            assertEquals("Could not read the saved connection. Enter it again.", model.settingsStatus)
+            val capture = model.media!!
+            assertEquals(pending, capture.draft)
+            assertTrue(capture.locked)
+            capture.cameraResult(identity.id, true)
+            advanceUntilIdle()
+            assertEquals(MediaPhase.REVIEW, capture.draft!!.phase)
+            assertTrue(capture.locked)
+            assertNull(capture.file)
+            assertEquals(0, server.requestCount)
+            model.saveConnection("http://127.0.0.1:1/api/v1", token)
+            advanceUntilIdle()
+            assertFalse(capture.locked)
+            assertTrue(capture.file!!.readBytes().contentEquals(byteArrayOf(1, 2, 3)))
+            assertEquals(identity, capture.draft!!.identity)
+        }
+    }
+
+    /** Media snapshots are keyed by connection scope, as in the shared native queue. */
+    private class ScopedMediaOutbox : MediaOutbox {
+        private val flows = mutableMapOf<String, MutableStateFlow<MediaSnapshot>>()
+        fun flow(connection: DeviceConnection) = flows.getOrPut(connection.scope) { MutableStateFlow(MediaSnapshot(emptyList())) }
+        override fun observeMedia(connection: DeviceConnection) = flow(connection)
+        override suspend fun enqueueMedia(connection: DeviceConnection, draft: MemoryCreate, inputs: List<MediaInput>) =
+            throw IOException("Not used")
+        override suspend fun retryMedia(connection: DeviceConnection, id: UUID) = Unit
+        override suspend fun cancelMedia(connection: DeviceConnection, id: UUID) = Unit
+        override suspend fun discardMedia(connection: DeviceConnection, id: UUID) = Unit
+        fun factory(root: File, valid: String? = null): (CoroutineScope) -> MediaCapture = { scope ->
+            MediaCapture(MediaDraftStore(root), this, scope, Dispatchers.Main, { _, _ -> valid }, {})
+        }
+    }
+
     private suspend fun TestScope.exercise(
         today: (ZoneId) -> LocalDate = { day },
+        media: ((CoroutineScope) -> MediaCapture)? = null,
+        failLoad: Boolean = false,
         test: suspend TestScope.(MobileWorkspace, MockWebServer, FakeOutbox) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -590,8 +717,9 @@ class MobileWorkspaceTest {
             val initial = DeviceConnection(server.url("/api/v1").toString(), token, true)
             val store = object : ConnectionStore {
                 private var connection: DeviceConnection? = initial
-                override fun load() = connection
-                override fun save(connection: DeviceConnection) { this.connection = connection }
+                private var unreadable = failLoad
+                override fun load() = if (unreadable) throw IOException("fixture") else connection
+                override fun save(connection: DeviceConnection) { this.connection = connection; unreadable = false }
                 override fun forget() { connection = null }
             }
             val outbox = FakeOutbox()
@@ -599,7 +727,7 @@ class MobileWorkspaceTest {
             val model = MobileWorkspace(store, outbox, allowDebugHttp = true, io = dispatcher, beginDraft = {
                 val offset = draftsStarted++
                 CaptureDraft(UUID(id.mostSignificantBits, id.leastSignificantBits + offset), captureTime.plusSeconds(offset))
-            }, today = today)
+            }, today = today, mediaFactory = media)
             try {
                 advanceUntilIdle()
                 test(model, server, outbox)

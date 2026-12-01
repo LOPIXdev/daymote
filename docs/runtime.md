@@ -71,10 +71,10 @@ npm.cmd --prefix web run build
 npm.cmd --prefix web run test:browser
 ```
 
-The browser suite seeds a synthetic pre-SP2.4 IndexedDB queue and runs the media transport against the preview proxy and an isolated API and media directory. Its test harness injects storage errors and takes control of selected HTTP replies to exercise fault handling. The Kotlin live loopback check starts its own disposable API on `127.0.0.1:18475` (override with `DAYMOTE_LIVE_PORT`) and runs the text and media HTTP contract tests. Configure `JAVA_HOME` and `ANDROID_HOME` first and pass the Gradle command after the script.
+The browser suite seeds a synthetic pre-SP2.4 IndexedDB queue and runs the media transport against the preview proxy and an isolated API and media directory. Its test harness injects storage errors and takes control of selected HTTP replies to exercise fault handling. The Kotlin live loopback check starts its own disposable API on `127.0.0.1:18475` (override with `DAYMOTE_LIVE_PORT`) and runs the text and media HTTP contract tests. It also runs the phone media chain: `MediaCaptureLiveTest` drives the real `MediaCapture` and review store with a synthetic camera file and recording, and records what the outbox contract receives. `MediaLiveLoopbackTest` then stages those drafts with the shared `MediaFiles`, drains them with `drainMedia` to the disposable API, and the driver checks the stored rows and original bytes as the owner. Keep the two tests in this order. SQLite persistence and WorkManager are covered by the native instrumentation suite. Configure `JAVA_HOME` and `ANDROID_HOME` first and pass the Gradle command after the script.
 
 ```powershell
-.\.venv\Scripts\python.exe tools\kotlin_live_loopback.py .\android\gradlew.bat -p android :core:test --tests dev.lopix.daymote.core.LiveLoopbackTest --rerun
+.\.venv\Scripts\python.exe tools\kotlin_live_loopback.py .\android\gradlew.bat -p android :mobile:testDebugUnitTest --tests dev.lopix.daymote.mobile.MediaCaptureLiveTest --rerun :native:testDebugUnitTest --tests dev.lopix.daymote.nativecapture.MediaLiveLoopbackTest --rerun :core:test --tests dev.lopix.daymote.core.LiveLoopbackTest --rerun
 ```
 
 Run the Android commands from `android/` with the SDK and pinned Gradle distribution available. Use a private Android user directory when generating debug signing material for a disposable run. Add `--offline` when the pinned artifacts are already cached.
@@ -82,8 +82,10 @@ Run the Android commands from `android/` with the SDK and pinned Gradle distribu
 ```powershell
 .\gradlew.bat :core:test --rerun :native:testDebugUnitTest --rerun :mobile:testDebugUnitTest --rerun :wear:testDebugUnitTest --rerun
 .\gradlew.bat :mobile:assembleDebug :wear:assembleDebug :mobile:processReleaseMainManifest :wear:processReleaseMainManifest
-.\gradlew.bat :native:assembleDebugAndroidTest
+.\gradlew.bat :native:assembleDebugAndroidTest :mobile:assembleDebugAndroidTest
 ```
+
+The phone instrumentation APK checks the capture FileProvider and manifest permissions, platform photo and AAC validation, and a short recording on an emulator. Its recorder test refuses to run outside an emulator. Run it only on a disposable AVD started with `-audio none` and without `-allow-host-audio`, so the guest microphone is silent and no host audio device is opened.
 
 From the repository root, the generated APKs are `android/mobile/build/outputs/apk/debug/mobile-debug.apk`, `android/wear/build/outputs/apk/debug/wear-debug.apk` and `android/native/build/outputs/apk/androidTest/debug/native-debug-androidTest.apk`. SP1.3 verified both app APKs with Build Tools 35.0.0 `apksigner verify` and `aapt2 dump badging`. The debug builds packaged `libandroidx.graphics.path.so` unstripped. Connected instrumentation is limited to a verified disposable emulator with explicit ADB targeting. See the [SP1 handoff](handoffs/SP1_HANDOFF.md) for test evidence and remaining QA.
 

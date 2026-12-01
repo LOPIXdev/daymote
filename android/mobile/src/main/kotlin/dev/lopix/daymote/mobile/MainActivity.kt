@@ -1,6 +1,7 @@
 package dev.lopix.daymote.mobile
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.WindowManager
@@ -16,17 +17,42 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.lopix.daymote.nativecapture.NativeRuntime
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val runtime by lazy { NativeRuntime.get(applicationContext) }
     private val workspace by viewModels<MobileWorkspace> {
-        viewModelFactory { initializer { MobileWorkspace(runtime.connections, runtime) } }
+        viewModelFactory {
+            initializer {
+                val app = applicationContext
+                MobileWorkspace(runtime.connections, runtime, mediaFactory = { scope ->
+                    MediaCapture(MediaDraftStore(File(app.filesDir, "instant-capture")), runtime,
+                        scope, Dispatchers.IO, ::validateAndroidMedia, { file ->
+                            app.revokeUriPermission(captureUri(app, file), CAMERA_GRANTS)
+                        })
+                })
+            }
+        }
     }
     private val speech by lazy { AndroidSpeech(this, workspace) }
     private val preferences by lazy { getSharedPreferences("daymote_capture", MODE_PRIVATE) }
     private var speechLanguage by mutableStateOf(SpeechLanguage.SYSTEM)
     private var permissionRound: Long? = null
+    private var photoRound: UUID? = null
+    private var audioPermissionRound: UUID? = null
+    private val photo = registerForActivityResult(CapturePhotoContract()) { accepted ->
+        val id = photoRound
+        photoRound = null
+        if (id != null) workspace.media?.cameraResult(id, accepted)
+    }
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val id = audioPermissionRound
+        audioPermissionRound = null
+        if (id != null) workspace.media?.microphoneResult(id, granted, AndroidOriginalRecorder(applicationContext))
+    }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val round = permissionRound
         permissionRound = null
@@ -38,22 +64,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         permissionRound = savedInstanceState?.getLong(PERMISSION_ROUND)?.takeIf { it != 0L }
+        photoRound = savedInstanceState?.getString("photo_round")?.let(UUID::fromString)
+        audioPermissionRound = savedInstanceState?.getString("audio_round")?.let(UUID::fromString)
         val languageTag = preferences.getString(SPEECH_LANGUAGE, null)
         speechLanguage = SpeechLanguage.entries.firstOrNull { it.tag == languageTag } ?: SpeechLanguage.SYSTEM
         enableEdgeToEdge()
         setContent {
             DaymoteApp(workspace, ::startSpeech, speech::finish, ::cancelSpeech, speechLanguage,
-                ::chooseSpeechLanguage, ::protectConnection)
+                ::chooseSpeechLanguage, ::protectConnection, ::startMedia)
         }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         permissionRound?.let { outState.putLong(PERMISSION_ROUND, it) }
+        photoRound?.let { outState.putString("photo_round", it.toString()) }
+        audioPermissionRound?.let { outState.putString("audio_round", it.toString()) }
     }
 
     override fun onStop() {
         speech.cancel()
+        workspace.media?.interrupt()
         super.onStop()
     }
 
@@ -69,7 +100,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startSpeech(useSystem: Boolean) {
-        if (permissionRound != null) return
+        if (permissionRound != null || audioPermissionRound != null || workspace.media?.ownsMicrophone == true) return
         val engine = speech.selectEngine(useSystem)
         if (engine == null) {
             workspace.voiceUnavailable()
@@ -81,6 +112,35 @@ class MainActivity : ComponentActivity() {
         } else {
             permissionRound = attempt.round
             permission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startMedia(medium: CaptureMedium) {
+        val media = workspace.media ?: return
+        if (workspace.busy || workspace.voice != null || permissionRound != null || audioPermissionRound != null ||
+            (medium == CaptureMedium.PHOTO && photoRound != null)) return
+        val draft = media.prepare(medium) ?: return
+        if (medium == CaptureMedium.PHOTO) {
+            photoRound = draft.identity.id
+            try {
+                photo.launch(captureUri(this, requireNotNull(media.file)))
+            } catch (_: ActivityNotFoundException) {
+                photoRound = null
+                media.launchFailed("No camera app is available.")
+            } catch (_: RuntimeException) {
+                photoRound = null
+                media.launchFailed("Could not open the camera.")
+            }
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            media.microphoneResult(draft.identity.id, true, AndroidOriginalRecorder(applicationContext))
+        } else {
+            audioPermissionRound = draft.identity.id
+            try {
+                audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+            } catch (_: RuntimeException) {
+                audioPermissionRound = null
+                media.launchFailed("Could not request microphone access.")
+            }
         }
     }
 

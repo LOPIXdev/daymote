@@ -71,7 +71,9 @@ private val daymoteColors = lightColorScheme(
 )
 
 private enum class Page(val title: String) { CAPTURE("Capture"), TODAY("Today"), CONNECTION("Connection") }
-private enum class CaptureMode(val title: String) { TEXT("Text"), DICTATION("Dictation") }
+private enum class CaptureMode(val title: String, val medium: CaptureMedium? = null) {
+    TEXT("Text"), DICTATION("Dictation"), PHOTO("Photo", CaptureMedium.PHOTO), AUDIO("Audio", CaptureMedium.AUDIO),
+}
 
 @Composable
 internal fun DaymoteApp(
@@ -82,6 +84,7 @@ internal fun DaymoteApp(
     speechLanguage: SpeechLanguage,
     chooseSpeechLanguage: (SpeechLanguage) -> Unit,
     protectConnection: (Boolean) -> Unit,
+    startMedia: (CaptureMedium) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(Page.CAPTURE) }
     var selected by remember(workspace.connectionVersion, workspace.day) { mutableStateOf<UUID?>(null) }
@@ -96,6 +99,7 @@ internal fun DaymoteApp(
         if (it != page) {
             selected = null
             cancelSpeech()
+            workspace.media?.interrupt()
             focus.clearFocus()
             page = it
         } else if (it == Page.TODAY) {
@@ -116,6 +120,9 @@ internal fun DaymoteApp(
     }
     LaunchedEffect(workspace.journalProblem) {
         if (workspace.journalProblem == JournalProblem.AUTH) selected = null
+    }
+    LaunchedEffect(workspace.media?.snapshot?.lastSynced?.id) {
+        if (workspace.media?.snapshot?.lastSynced != null) workspace.refreshJournalIfVisible()
     }
     val activePage = page
     DisposableEffect(activePage) {
@@ -138,7 +145,7 @@ internal fun DaymoteApp(
                         Page.CAPTURE -> CapturePane(workspace, onConnect = { open(Page.CONNECTION) }, startSpeech = {
                             focus.clearFocus()
                             startSpeech(it)
-                        }, finishSpeech, cancelSpeech, speechLanguage, chooseSpeechLanguage, copy)
+                        }, finishSpeech, cancelSpeech, speechLanguage, chooseSpeechLanguage, copy, startMedia)
                         Page.TODAY -> TodayPane(workspace, selected, { selected = it }, { open(Page.CONNECTION) }, copy)
                         Page.CONNECTION -> ConnectionPane(workspace)
                     }
@@ -168,15 +175,19 @@ private fun CapturePane(
     speechLanguage: SpeechLanguage,
     chooseSpeechLanguage: (SpeechLanguage) -> Unit,
     copy: (String) -> Unit,
+    startMedia: (CaptureMedium) -> Unit,
 ) {
     var confirmClear by remember { mutableStateOf(false) }
     var chooseLanguage by remember { mutableStateOf(false) }
     var preferredMode by rememberSaveable { mutableStateOf(CaptureMode.TEXT) }
     val editor = workspace.editor
     val voice = workspace.voice
+    val media = workspace.media
+    val mediaDraft = media?.draft
     val mode = when {
         voice != null || editor.original != null -> CaptureMode.DICTATION
         editor.text.isNotEmpty() -> CaptureMode.TEXT
+        mediaDraft != null -> CaptureMode.entries.first { it.medium == mediaDraft.medium }
         else -> preferredMode
     }
     val locked = workspace.draftLocked
@@ -190,12 +201,15 @@ private fun CapturePane(
                     onClick = { preferredMode = input },
                     label = { Text(input.title) },
                     modifier = Modifier.heightIn(min = 48.dp),
-                    enabled = !workspace.busy && !locked && voice == null &&
+                    enabled = !workspace.busy && !locked && voice == null && (mediaDraft == null || mode == input) &&
                         (editor.text.isEmpty() && editor.original == null || mode == input),
                 )
             }
         }
-        EntryPanel {
+        val medium = mode.medium
+        if (medium != null && media != null) {
+            MediaCapturePanel(media, medium, startMedia) { preferredMode = mode }
+        } else EntryPanel {
             if (locked) {
                 StatusText("This draft belongs to another connection. Restore that connection to continue.", error = true)
                 TextButton(onClick = { confirmClear = true }, enabled = !workspace.busy) { Text("Clear draft") }
@@ -265,6 +279,7 @@ private fun CapturePane(
         }
         workspace.queueStatus?.let { StatusText(it, error = it.startsWith("Could not")) }
         PendingEntries(workspace, copy)
+        if (media != null) MediaQueuePanel(media, workspace.zone)
     }
     if (confirmClear) ConfirmAction("Clear this draft?", "The text in the editor will be cleared.", "Clear draft",
         onDismiss = { confirmClear = false }, onConfirm = { confirmClear = false; workspace.clearDraft() })

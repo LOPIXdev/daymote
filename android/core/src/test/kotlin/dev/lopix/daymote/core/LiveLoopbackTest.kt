@@ -6,6 +6,7 @@ import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -23,6 +24,38 @@ import org.junit.Test
  * exchange file and verifies the owner's view of this test's writes afterwards.
  */
 class LiveLoopbackTest {
+    @Test
+    fun `phone finalizes separate photo and AAC recordings with their original metadata`() {
+        val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
+        assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
+        val input = Json.parseToJsonElement(File(exchange!!, "input.json").readText()).jsonObject
+        fun text(key: String) = input.getValue(key).jsonPrimitive.content
+        val phone = CaptureApi(CaptureApiConfig(text("api"), text("phone_token"), allowDebugHttp = true))
+        phone.verifyEnrollment()
+        val results = listOf(
+            Triple("camera.png", MediaKind.IMAGE, "image/png"),
+            Triple("tone.m4a", MediaKind.AUDIO, "audio/mp4"),
+        ).map { (filename, kind, type) ->
+            val original = File(exchange, filename)
+            val digest = MessageDigest.getInstance("SHA-256").digest(original.readBytes()).joinToString("") { "%02x".format(it) }
+            val asset = MediaAsset(UUID.randomUUID(), kind, filename, type, original.length(), digest)
+            val audio = kind == MediaKind.AUDIO
+            val capture = MemoryCreate(UUID.randomUUID(),
+                if (audio) CaptureMethod.AUDIO_RECORDING else CaptureMethod.MEDIA_IMPORT,
+                CaptureSource.ANDROID, Instant.parse(text("phone_at")),
+                originalNote = "Synthetic camera note".takeUnless { audio },
+                originalAudioAssetId = asset.id.takeIf { audio }, assets = listOf(asset))
+            val cancellation = MediaCancellation()
+            phone.declareMedia(capture, cancellation)
+            phone.uploadMedia(capture.id, asset, original, cancellation)
+            phone.finalizeMedia(capture, cancellation)
+            assertEquals(capture.originalNote, phone.get(capture.id).originalNote)
+            JsonObject(mapOf("memory_id" to JsonPrimitive(capture.id.toString()),
+                "asset_id" to JsonPrimitive(asset.id.toString()), "fixture" to JsonPrimitive(filename)))
+        }
+        File(exchange, "phone-media-output.json").writeText(JsonArray(results).toString())
+    }
+
     @Test
     fun `kotlin streams an original and validates a live finalization receipt`() {
         val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
