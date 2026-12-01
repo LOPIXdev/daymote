@@ -37,7 +37,9 @@ import org.junit.Test
 class MobileWorkspaceTest {
     private val captureTime = Instant.parse("2026-11-29T11:06:05.123456Z")
     private val id = UUID.fromString("c7f359e1-f25a-4b84-b05e-3758271c90d3")
-    private val token = "t".repeat(43)
+    private val ownerId = "a".repeat(32)
+    private val token = "dm1.$ownerId.phone.${"b".repeat(32)}.${"t".repeat(43)}"
+    private val foreignToken = token.replace(ownerId, "c".repeat(32))
     private val raw = "  A thought 💡\n"
 
     @Test
@@ -217,7 +219,7 @@ class MobileWorkspaceTest {
     }
 
     @Test
-    fun `a different token hides pending text and the original token restores it`() = runTest {
+    fun `same owner renewal retains pending text and a foreign owner cannot see it`() = runTest {
         exercise { model, server, outbox ->
             val owner = DeviceConnection(checkNotNull(model.url), token, true)
             model.changeText(raw)
@@ -228,10 +230,15 @@ class MobileWorkspaceTest {
             advanceUntilIdle()
             assertTrue(model.pending.single().error.orEmpty().contains("Access denied"))
             val url = server.url("/api/v1").toString()
-            model.saveConnection(url, "y".repeat(43))
+            model.saveConnection(url, token.replace(".phone.", ".capture."))
+            advanceUntilIdle()
+            assertTrue(model.settingsStatus.orEmpty().contains("phone device token"))
+            assertEquals(raw, model.pending.single().payload.rawText)
+            model.saveConnection(url, foreignToken)
             advanceUntilIdle()
             assertTrue(model.pending.isEmpty())
-            model.saveConnection(url, token)
+            val replacement = token.substringBeforeLast('.') + "." + "y".repeat(43)
+            model.saveConnection(url, replacement)
             advanceUntilIdle()
             assertEquals(raw, model.pending.single().payload.rawText)
             model.forgetConnection()
@@ -305,7 +312,7 @@ class MobileWorkspaceTest {
             assertEquals(2, server.requestCount)
             assertFalse(model.busy)
 
-            model.saveConnection(checkNotNull(model.url), "y".repeat(43))
+            model.saveConnection(checkNotNull(model.url), foreignToken)
             advanceUntilIdle()
             assertNull(model.records)
             assertNull(model.inboxError)
@@ -369,12 +376,6 @@ class MobileWorkspaceTest {
             advanceUntilIdle()
             assertNull(model.edit)
             assertEquals(original.copy(text = "Edited"), model.records?.single())
-            server.enqueue(response(204))
-            var confirmed = false
-            model.deleteRecord(original) { confirmed = true }
-            advanceUntilIdle()
-            assertTrue(confirmed)
-            assertTrue(checkNotNull(model.records).isEmpty())
 
             assertEquals("GET", server.takeRequest().method)
             repeat(2) {
@@ -383,9 +384,7 @@ class MobileWorkspaceTest {
                 assertEquals("/api/v1/captures/$id", edit.path)
                 assertEquals("""{"text":"Edited"}""", edit.body.readUtf8())
             }
-            val deletion = server.takeRequest()
-            assertEquals("DELETE", deletion.method)
-            assertEquals("/api/v1/captures/$id", deletion.path)
+            assertEquals(3, server.requestCount)
         }
     }
 

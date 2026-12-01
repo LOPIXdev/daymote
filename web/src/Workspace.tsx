@@ -27,7 +27,7 @@ export function Workspace({ view, session, scratch, online, expire, goInbox }: P
     if (!navigator.onLine || !current()) return
     setListState('loading')
     try {
-      const records = await listDrops()
+      const records = await listDrops(session.csrf)
       if (run === version.current && current()) { setDrops(records); setListState('ready'); setListError('') }
     } catch (cause) {
       if (run === version.current && current()) {

@@ -5,11 +5,11 @@ import java.util.UUID
 import kotlinx.coroutines.flow.Flow
 
 enum class QueueFailure(val message: String, val terminal: Boolean = false) {
-    AUTH("Access denied. Check the device token in Connection."),
+    AUTH("Access denied. Update the device token in Connection, then retry sync."),
     NETWORK("Could not reach the API. Sync will retry."),
     SERVER("The server is temporarily unavailable. Sync will retry."),
     UNCONFIRMED("Could not verify the server response. Sync will retry."),
-    CONFLICT("The server already has a different drop with this ID.", true),
+    CONFLICT("The server could not accept this drop ID.", true),
     DELETED("This drop was deleted on the server.", true),
     REJECTED("The server rejected this drop. Review the text before making a new capture.", true),
 }

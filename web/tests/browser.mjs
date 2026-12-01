@@ -1,12 +1,13 @@
 // Run after the production build, from web/ via npm run test:browser.
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 
@@ -17,15 +18,22 @@ const apiPort = process.env.DAYMOTE_TEST_API_PORT ?? '18473'
 const directory = await mkdtemp(join(tmpdir(), 'daymote-browser-'))
 const secret = () => randomBytes(32).toString('base64url')
 const credential = secret()
-const device = secret()
+const python = join(root, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
+const primaryDb = join(directory, 'test.sqlite3')
+const otherDb = join(directory, 'other.sqlite3')
 let server, service, context
 
-async function startBackend(owner) {
-  const python = join(root, process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python')
+async function issueDevice(role) {
+  const { stdout } = await promisify(execFile)(python, ['-m', 'backend.admin', '--db', primaryDb, 'issue-device', role],
+    { cwd: root, windowsHide: true })
+  return JSON.parse(stdout).token
+}
+
+async function startBackend(owner, db = primaryDb) {
   const proc = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', apiPort, '--no-access-log'], {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, DAYMOTE_WEB_ORIGIN: origin, DAYMOTE_SECURE_COOKIE: 'false', DAYMOTE_OWNER_SECRET: owner,
-      DAYMOTE_DEVICE_TOKEN: device, DAYMOTE_DB_PATH: join(directory, 'test.sqlite3') },
+      DAYMOTE_DB_PATH: db },
   })
   const stopped = once(proc, 'exit')
   service = async () => { proc.kill(); await stopped }
@@ -79,7 +87,8 @@ try {
   }
   async function records() {
     return page.evaluate(async () => {
-      const response = await fetch('/api/v1/captures', { cache: 'no-store' })
+      const { csrf } = JSON.parse(sessionStorage.getItem('daymote.session'))
+      const response = await fetch('/api/v1/captures', { cache: 'no-store', headers: { 'X-CSRF-Token': csrf } })
       if (!response.ok) throw new Error('Unable to read test records')
       return response.json()
     })
@@ -91,6 +100,8 @@ try {
   await button('Sign in').click()
   await page.getByRole('alert').filter({ hasText: 'not accepted' }).waitFor()
   await signIn()
+  assert.ok(await page.evaluate(value => ![localStorage, sessionStorage].some(storage =>
+    Object.values(storage).some(item => item.includes(value))), credential), 'Owner credential was persisted')
   assert.ok((await context.cookies(`${origin}/api/v1/captures`)).some(cookie => cookie.name === 'daymote_session'))
   await page.waitForFunction(async () => (await indexedDB.databases()).some(db => db.name === 'daymote.pending'))
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
@@ -211,27 +222,33 @@ try {
   await row(held).getByText('Pending', { exact: true }).waitFor()
   await signOut()
 
-  // An owner-credential rotation exercises isolation against a second valid login.
+  // A distinct owner at the same origin cannot access or upload the original queue.
   await service()
   const other = secret()
-  await startBackend(other)
+  await startBackend(other, otherDb)
+  await page.unroute(apiRoute)
   await signIn(other)
   await button('Inbox').click()
-  await row(localText).waitFor()
+  await page.getByRole('heading', { name: 'Your inbox is empty' }).waitFor()
+  assert.equal((await records()).length, 0)
   assert.equal(await row(held).count(), 0)
   await signOut()
   await service()
-  await startBackend(credential)
-  await page.unroute(apiRoute)
-  await signIn()
+  // Rotating the credential for the original database retains its owner and queue.
+  const rotated = secret()
+  await startBackend(rotated)
+  await signIn(rotated)
   await button('Inbox').click()
   await row(held).getByText('Synced', { exact: true }).waitFor()
   assert.equal((await records()).filter(item => item.raw_text === held).length, 1)
-  console.log('PASS 503 retention, expiry and draft recovery, logout retention, owner isolation, startup replay.')
+  console.log('PASS 503 retention, session loss, draft recovery, different-owner isolation at the same origin, and same-owner replay after rotation.')
 
   const endpoint = `${origin}/api/v1/captures`
-  const bearer = { Authorization: `Bearer ${device}`, 'Content-Type': 'application/json' }
-  const send = (method, path = '', body, headers = bearer) => fetch(endpoint + path, {
+  const bearer = token => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' })
+  const phoneHeaders = bearer(await issueDevice('phone'))
+  const wearHeaders = bearer(await issueDevice('capture'))
+  const shortcutHeaders = bearer(await issueDevice('capture'))
+  const send = (method, path = '', body, headers = phoneHeaders) => fetch(endpoint + path, {
     method, headers, body: JSON.stringify(body),
   })
   const deviceDrop = (source, input_type, captured_at, raw_text, display = raw_text) => ({
@@ -251,7 +268,19 @@ try {
     assert.deepEqual(await response.json(), { detail: 'unauthorized' })
     assert.equal(response.headers.get('Cache-Control'), 'no-store')
   }
-  for (const drop of [ios, phone, wear]) assert.equal((await send('POST', '', drop)).status, 201)
+  for (const [drop, headers] of [[ios, shortcutHeaders], [phone, phoneHeaders], [wear, wearHeaders]]) {
+    const created = await send('POST', '', drop, headers)
+    assert.equal(created.status, 201)
+    if (headers !== phoneHeaders) assert.deepEqual(Object.keys(await created.json()).sort(), ['captured_at', 'id', 'received_at'])
+  }
+  for (const denied of [
+    await send('GET', '', undefined, wearHeaders),
+    await send('PATCH', `/${phone.id}`, { text: 'Denied edit' }, shortcutHeaders),
+    await send('DELETE', `/${phone.id}`),
+  ]) {
+    assert.equal(denied.status, 403)
+    assert.deepEqual(await denied.json(), { detail: 'insufficient_scope' })
+  }
   await page.reload()
   await button('Inbox').click()
   const phoneRow = row('END OF ORIGINAL')
@@ -311,10 +340,13 @@ try {
   console.log('PASS bearer device payloads in the owner inbox, provenance, UTC/Istanbul time, session boundary, immutable original, edit replay and tombstone.')
 
   let conflictAttempts = 0
+  const csrf = await page.evaluate(() => JSON.parse(sessionStorage.getItem('daymote.session')).csrf)
   await interceptPosts(async route => {
     conflictAttempts++
     const pending = route.request().postDataJSON()
-    assert.equal((await send('DELETE', `/${pending.id}`)).status, 204)
+    assert.equal((await context.request.delete(`${endpoint}/${pending.id}`, {
+      headers: { Origin: origin, 'X-CSRF-Token': csrf },
+    })).status(), 204)
     return route.continue()
   })
   await capture('Terminal conflict')
@@ -333,6 +365,8 @@ try {
   await context?.close()
   await server?.close()
   await service?.()
-  for (const suffix of ['', '-shm', '-wal', '-journal']) await rm(join(directory, 'test.sqlite3' + suffix), { force: true })
+  for (const db of [primaryDb, otherDb]) {
+    for (const suffix of ['', '-shm', '-wal', '-journal']) await rm(db + suffix, { force: true })
+  }
   await rmdir(directory)
 }

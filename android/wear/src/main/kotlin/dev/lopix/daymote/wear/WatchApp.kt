@@ -203,7 +203,7 @@ private fun ConnectionScreen(workspace: WatchWorkspace, close: () -> Unit) {
         item { WatchTitle("Connection") }
         workspace.connectionNotice?.let { notice -> item { NoticeText(notice) } }
         item { WatchField("API URL", address, workspace::changeConnectionAddress, keyboardType = KeyboardType.Uri, enabled = !workspace.busy) }
-        item { WatchField("Device token", token, workspace::changeConnectionToken, keyboardType = KeyboardType.Password, enabled = !workspace.busy) }
+        item { WatchField("Capture-only device token", token, workspace::changeConnectionToken, keyboardType = KeyboardType.Password, enabled = !workspace.busy) }
         item {
             PrimaryAction("Save connection", {
                 keyboard?.hide()

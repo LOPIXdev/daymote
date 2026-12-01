@@ -35,11 +35,16 @@ export async function request(path: string, method = 'GET', csrf?: string, body?
   return response
 }
 
-export async function login(credential: string): Promise<string> {
+export type Login = { csrf: string, ownerId: string }
+
+export async function login(credential: string): Promise<Login> {
   const response = await request('/auth/login', 'POST', undefined, { credential })
   const data = await response.json()
-  if (typeof data.csrf_token !== 'string' || !data.csrf_token) throw new Error('Invalid login response')
-  return data.csrf_token
+  if (typeof data?.csrf_token !== 'string' || !/^[0-9a-f]{64}$/.test(data.csrf_token)
+    || typeof data.owner_id !== 'string' || !/^[0-9a-f]{32}$/.test(data.owner_id)) {
+    throw new Error('Invalid login response')
+  }
+  return { csrf: data.csrf_token, ownerId: data.owner_id }
 }
 
 export async function logout(csrf: string) {

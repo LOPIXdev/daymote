@@ -10,17 +10,25 @@ internal fun drainQueue(
     queue: QueueStore,
     scope: String,
     stillActive: () -> Boolean,
+    verify: () -> Unit,
     create: (CaptureCreate) -> Unit,
 ): Boolean {
     val pending = queue.snapshot(scope).pending
     if (pending.any { it.failure == QueueFailure.AUTH }) return false
     val eligible = pending.filterNot(QueuedCapture::terminal)
+    var verified = false
     for (item in eligible.take(20)) {
         if (!stillActive()) return false
         try {
+            if (!verified) {
+                verify()
+                verified = true
+                if (!stillActive()) return false
+            }
             create(item.payload)
         } catch (error: IOException) {
-            val failure = classify(error)
+            val classified = classify(error)
+            val failure = if (!verified && classified.terminal) QueueFailure.UNCONFIRMED else classified
             queue.fail(scope, item.payload.id, failure)
             if (failure == QueueFailure.AUTH) return false
             if (!failure.terminal) return true

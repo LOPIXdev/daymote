@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.CaptureSource
+import dev.lopix.daymote.core.DeviceRole
 import dev.lopix.daymote.core.InputType
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
@@ -181,7 +182,9 @@ internal class WatchWorkspace(
         connectionNotice = null
         val destination = address.trim().removeSuffix("/")
         val connection = try {
-            DeviceConnection(destination, token.trim(), allowDebugHttp)
+            DeviceConnection(destination, token.trim(), allowDebugHttp).also {
+                require(it.role == DeviceRole.CAPTURE) { "Enter a capture-only device token." }
+            }
         } catch (error: IllegalArgumentException) {
             connectionNotice = WatchNotice(error.message ?: "Check the URL and token.", error = true)
             return@work

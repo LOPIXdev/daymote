@@ -20,10 +20,13 @@ class SqliteQueueTest {
 
     @Test
     fun reopensWithExactPayloadAndKeepsOwnersSeparate() = withDatabase { open ->
-        val originalOwner = DeviceConnection("https://example.test/api/v1/", "x".repeat(43), false)
-        val differentOwner = DeviceConnection("https://example.test/api/v1", "y".repeat(43), false)
-        val restoredOwner = DeviceConnection("https://EXAMPLE.test/api/v1", "x".repeat(43), false)
-        val otherServer = DeviceConnection("https://elsewhere.test/api/v1", "x".repeat(43), false)
+        val ownerId = "a".repeat(32)
+        val token = "dm1.$ownerId.capture.${"b".repeat(32)}.${"x".repeat(43)}"
+        val originalOwner = DeviceConnection("https://example.test/api/v1/", token, false)
+        val differentOwner = DeviceConnection("https://example.test/api/v1", token.replace(ownerId, "c".repeat(32)), false)
+        val replacement = token.substringBeforeLast('.') + "." + "y".repeat(43)
+        val restoredOwner = DeviceConnection("https://EXAMPLE.test/api/v1", replacement, false)
+        val otherServer = DeviceConnection("https://elsewhere.test/api/v1", token, false)
         open().use { queue ->
             queue.enqueue(originalOwner.scope, payload)
             queue.enqueue(originalOwner.scope, payload)

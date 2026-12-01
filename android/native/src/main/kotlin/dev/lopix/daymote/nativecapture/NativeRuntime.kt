@@ -100,9 +100,9 @@ class NativeRuntime private constructor(private val context: Context) : Outbox {
             drainQueue(queue, connection.scope, stillActive = {
                 ensureActive()
                 loadConnection() == connection
-            }, create = { payload ->
-                trace("post_started")
+            }, verify = api::verifyEnrollment, create = { payload ->
                 try {
+                    trace("post_started")
                     api.create(payload)
                     trace("post_ack_validated")
                 } catch (error: CaptureApiException) {

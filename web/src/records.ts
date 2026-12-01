@@ -16,8 +16,8 @@ function record(value: unknown): RecordDrop {
   return r as RecordDrop
 }
 
-export async function listDrops() {
-  const response = await request('/captures')
+export async function listDrops(csrf: string) {
+  const response = await request('/captures', 'GET', csrf)
   const data: unknown = await response.json()
   if (!Array.isArray(data)) throw new Error('Invalid inbox response')
   return data.map(record)

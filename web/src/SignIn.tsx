@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from 'react'
-import { ApiError, errorMessage, login } from './api'
+import { ApiError, errorMessage, login, type Login } from './api'
 import { Icon } from './Icon'
 
-export function SignIn({ onLogin }: { onLogin: (csrf: string, credential: string) => void | Promise<void> }) {
+export function SignIn({ onLogin }: { onLogin: (session: Login) => void }) {
   const [secret, setSecret] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -12,7 +12,9 @@ export function SignIn({ onLogin }: { onLogin: (csrf: string, credential: string
     setBusy(true)
     setError('')
     try {
-      await onLogin(await login(secret), secret)
+      const session = await login(secret)
+      setSecret('')
+      onLogin(session)
     } catch (cause) {
       setError(cause instanceof ApiError && cause.status === 401 ? 'The owner credential was not accepted.' : errorMessage(cause))
     } finally {

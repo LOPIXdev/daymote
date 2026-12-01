@@ -29,7 +29,7 @@ class WatchWorkspaceTest {
     private val captureTime = Instant.parse("2026-11-29T12:30:01.123456Z")
     private val id = UUID.fromString("d1e3dda6-af48-49aa-bdac-2a133c657bbf")
     private val original = "  Watch thought 💡\n"
-    private val token = "x".repeat(43)
+    private val token = "dm1.${"a".repeat(32)}.capture.${"b".repeat(32)}.${"x".repeat(43)}"
 
     @Test
     fun `fake system speech result waits for review and keeps the exact first final transcript`() = runTest {
@@ -102,6 +102,11 @@ class WatchWorkspaceTest {
             advanceUntilIdle()
             assertTrue(watch.pending.isEmpty())
             assertEquals(original, watch.review?.raw)
+
+            watch.saveConnection("https://example.test/api/v1", token.replace(".capture.", ".phone."), {})
+            advanceUntilIdle()
+            assertTrue(watch.connectionNotice?.error == true)
+            assertTrue(watch.pending.isEmpty())
 
             watch.saveConnection("https://example.test/api/v1", token) {}
             advanceUntilIdle()

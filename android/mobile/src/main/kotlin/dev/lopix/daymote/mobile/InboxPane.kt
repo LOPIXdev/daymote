@@ -88,7 +88,6 @@ internal fun InboxPane(
 @Composable
 private fun DropDetail(workspace: MobileWorkspace, record: CaptureRecord, onBack: () -> Unit, copy: (String) -> Unit) {
     val edit = workspace.edit?.takeIf { it.id == record.id }
-    var confirmDelete by remember(record.id) { mutableStateOf(false) }
     var copied by remember(record.id) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -110,7 +109,6 @@ private fun DropDetail(workspace: MobileWorkspace, record: CaptureRecord, onBack
                     OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = !workspace.busy) { Text("Edit") }
                     TextButton(onClick = { copy(record.text); copied = "Display text copied." }) { Text("Copy") }
                     TextButton(onClick = { copy(record.rawText); copied = "Original text copied." }) { Text("Copy original") }
-                    TextButton(onClick = { confirmDelete = true }, enabled = !workspace.busy) { Text("Delete") }
                 } else {
                     Button(onClick = { workspace.saveEdit(record) }, enabled = !workspace.busy && validText(edit.text)) {
                         Text("Save edit")
@@ -121,14 +119,6 @@ private fun DropDetail(workspace: MobileWorkspace, record: CaptureRecord, onBack
             copied?.let { StatusText(it) }
             workspace.inboxError?.let { StatusText(it, error = true) }
         }
-    }
-    if (confirmDelete) {
-        ConfirmAction("Delete this drop?", "This removes the drop from the shared inbox.", "Delete drop", {
-            confirmDelete = false
-        }, {
-            confirmDelete = false
-            workspace.deleteRecord(record, onBack)
-        })
     }
 }
 

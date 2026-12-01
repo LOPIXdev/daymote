@@ -3,16 +3,53 @@ import os
 import re
 import secrets
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from time import time
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import HTTPException, Request, Response
+
+from backend.storage import Storage
 
 SESSION_COOKIE = "daymote_session"
 SESSION_SECONDS = 12 * 60 * 60
 API_PREFIX = "/api/v1"
 SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}")
+DEVICE_PATTERN = re.compile(r"dm1\.([a-f0-9]{32})\.(capture|phone)\.([a-f0-9]{32})\.([A-Za-z0-9_-]{43})")
+
+
+class Permission(Enum):
+    CREATE = "create"
+    READ = "read"
+    EDIT = "edit"
+    DELETE = "delete"
+
+
+DEVICE_PERMISSIONS = {
+    "capture": frozenset({Permission.CREATE}),
+    "phone": frozenset({Permission.CREATE, Permission.READ, Permission.EDIT}),
+}
+
+
+@dataclass(frozen=True)
+class Principal:
+    owner_id: str
+    permissions: frozenset[Permission]
+    device_role: str | None = None
+
+
+def device_digest(token: str) -> bytes:
+    return hmac.digest(b"daymote-device-v1", token.encode("ascii"), "sha256")
+
+
+def issue_device(storage: Storage, role: str, expires_at: int) -> tuple[str, str]:
+    owner_id = storage.owner_id()
+    device_id = uuid4().hex
+    token = f"dm1.{owner_id}.{role}.{device_id}.{secrets.token_urlsafe(32)}"
+    storage.add_device(owner_id, device_id, role, device_digest(token), expires_at)
+    return device_id, token
 
 
 @dataclass(frozen=True)
@@ -21,14 +58,10 @@ class Settings:
     web_origin: str
     secure_cookie: bool
     owner_secret: str = field(repr=False)
-    device_token: str = field(repr=False)
 
     @classmethod
     def from_environment(cls) -> "Settings":
         owner = required_secret("DAYMOTE_OWNER_SECRET")
-        device = required_secret("DAYMOTE_DEVICE_TOKEN")
-        if secret_matches(owner, device):
-            raise RuntimeError("Daymote owner and device credentials must be distinct.")
         cookie_mode = os.environ.get("DAYMOTE_SECURE_COOKIE", "true")
         if cookie_mode not in {"true", "false"}:
             raise RuntimeError("DAYMOTE_SECURE_COOKIE must be true or false.")
@@ -39,7 +72,10 @@ class Settings:
         db_path = os.environ.get("DAYMOTE_DB_PATH", "./data/daymote.sqlite3")
         if not db_path.strip() or db_path == ":memory:":
             raise RuntimeError("DAYMOTE_DB_PATH must identify a persistent SQLite file.")
-        return cls(Path(db_path), origin, secure, owner, device)
+        return cls(Path(db_path), origin, secure, owner)
+
+    def session_key_id(self) -> bytes:
+        return hmac.digest(self.owner_secret.encode("ascii"), b"daymote-session-key-v2", "sha256")
 
 
 def required_secret(name: str) -> str:
@@ -68,7 +104,7 @@ def secret_matches(provided: str, expected: str) -> bool:
 
 
 def require_origin(request: Request) -> None:
-    if request.headers.get("origin") != request.app.state.settings.web_origin:
+    if request.headers.getlist("origin") != [request.app.state.settings.web_origin]:
         raise HTTPException(403, "origin_not_allowed")
 
 
@@ -89,28 +125,53 @@ def unauthorized() -> HTTPException:
     return HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
 
-def require_session(request: Request) -> bytes:
+def require_session(request: Request) -> tuple[str, bytes]:
     token = cookie_token(request)
     if token is None:
         raise unauthorized()
     digest = session_hash(request.app.state.settings, token)
-    if not request.app.state.storage.has_session(digest, int(time())):
+    owner_id = request.app.state.storage.session_owner(digest, int(time()))
+    if owner_id is None:
         raise unauthorized()
     if request.method != "GET":
         require_origin(request)
-        if not secret_matches(request.headers.get("x-csrf-token", ""), csrf_token(token)):
-            raise HTTPException(403, "invalid_csrf_token")
-    return digest
+    csrf = request.headers.getlist("x-csrf-token")
+    if len(csrf) != 1 or not secret_matches(csrf[0], csrf_token(token)):
+        raise HTTPException(403, "invalid_csrf_token")
+    return owner_id, digest
 
 
-def require_capture_access(request: Request) -> None:
-    authorization = request.headers.get("authorization")
-    if authorization is None:
-        require_session(request)
-        return
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not secret_matches(token, request.app.state.settings.device_token):
+def device_principal(request: Request, authorization: list[str]) -> Principal:
+    if len(authorization) != 1:
         raise unauthorized()
+    scheme, _, token = authorization[0].partition(" ")
+    match = DEVICE_PATTERN.fullmatch(token) if scheme.lower() == "bearer" else None
+    if match is None:
+        raise unauthorized()
+    owner_id, role, device_id, _ = match.groups()
+    device = request.app.state.storage.active_device(owner_id, device_id, int(time()))
+    if device is None or device["role"] != role or not hmac.compare_digest(device["token_hash"], device_digest(token)):
+        raise unauthorized()
+    return Principal(owner_id, DEVICE_PERMISSIONS[role], role)
+
+
+def verify_device(request: Request) -> dict[str, str | None]:
+    principal = device_principal(request, request.headers.getlist("authorization"))
+    return {"owner_id": principal.owner_id, "role": principal.device_role}
+
+
+def require_access(permission: Permission):
+    def check(request: Request) -> Principal:
+        authorization = request.headers.getlist("authorization")
+        if authorization:
+            principal = device_principal(request, authorization)
+        else:
+            owner_id, _ = require_session(request)
+            principal = Principal(owner_id, frozenset(Permission))
+        if permission not in principal.permissions:
+            raise HTTPException(403, "insufficient_scope")
+        return principal
+    return check
 
 
 def login(request: Request, response: Response, credential: str) -> dict[str, str]:
@@ -120,7 +181,7 @@ def login(request: Request, response: Response, credential: str) -> dict[str, st
     token = secrets.token_urlsafe(32)
     previous = cookie_token(request)
     now = int(time())
-    request.app.state.storage.put_session(
+    owner_id = request.app.state.storage.put_session(
         session_hash(settings, token),
         now + SESSION_SECONDS,
         now,
@@ -130,12 +191,14 @@ def login(request: Request, response: Response, credential: str) -> dict[str, st
         SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True,
         secure=settings.secure_cookie, samesite="strict", path=API_PREFIX,
     )
-    return {"csrf_token": csrf_token(token)}
+    return {"csrf_token": csrf_token(token), "owner_id": owner_id}
 
 
 def logout(request: Request) -> Response:
-    digest = require_session(request)
-    request.app.state.storage.delete_session(digest)
+    if request.headers.getlist("authorization"):
+        raise unauthorized()
+    owner_id, digest = require_session(request)
+    request.app.state.storage.delete_session(owner_id, digest)
     response = Response(status_code=204)
     response.delete_cookie(
         SESSION_COOKIE, httponly=True, secure=request.app.state.settings.secure_cookie,

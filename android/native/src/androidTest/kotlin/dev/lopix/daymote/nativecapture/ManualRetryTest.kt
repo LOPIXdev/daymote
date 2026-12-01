@@ -28,12 +28,18 @@ class ManualRetryTest {
             val manager = WorkManager.getInstance(context)
             val runtime = NativeRuntime.get(context)
             assertNull(runtime.connections.load())
-            val connection = DeviceConnection("https://example.invalid/api/v1", "t".repeat(43), false)
+            val token = "dm1.${"a".repeat(32)}.phone.${"b".repeat(32)}.${"t".repeat(43)}"
+            val connection = DeviceConnection("https://example.invalid/api/v1", token, false)
             val previous = OneTimeWorkRequestBuilder<BackoffProbeWorker>()
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
             try {
                 runtime.connections.save(connection)
+                assertEquals(connection, runtime.connections.load())
+                val replacement = DeviceConnection(connection.url, token.substringBeforeLast('.') + "." + "z".repeat(43), false)
+                runtime.connections.save(replacement)
+                assertEquals(replacement, runtime.connections.load())
+                assertEquals(connection.scope, replacement.scope)
                 manager.enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, previous).await()
                 val backedOff = withTimeout(20_000) {
                     manager.getWorkInfoByIdFlow(previous.id).filterNotNull().first {
@@ -42,7 +48,7 @@ class ManualRetryTest {
                 }
                 assertTrue(backedOff.nextScheduleTimeMillis > System.currentTimeMillis() + 60_000)
 
-                runtime.retry(connection)
+                runtime.retry(replacement)
 
                 val requests = withTimeout(10_000) {
                     manager.getWorkInfosForUniqueWorkFlow(WORK_NAME).first { work ->

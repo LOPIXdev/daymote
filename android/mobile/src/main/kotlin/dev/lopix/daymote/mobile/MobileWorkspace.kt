@@ -9,6 +9,7 @@ import dev.lopix.daymote.core.CaptureApi
 import dev.lopix.daymote.core.CaptureApiException
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.CaptureRecord
+import dev.lopix.daymote.core.DeviceRole
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.Outbox
@@ -204,7 +205,9 @@ internal class MobileWorkspace(
         settingsStatus = null
         val destination = address.trim().removeSuffix("/")
         val connection = try {
-            DeviceConnection(destination, token.trim(), allowDebugHttp)
+            DeviceConnection(destination, token.trim(), allowDebugHttp).also {
+                require(it.role == DeviceRole.PHONE) { "Enter a phone device token." }
+            }
         } catch (error: IllegalArgumentException) {
             settingsStatus = error.message ?: "Check the API URL and device token."
             return@work
@@ -305,13 +308,6 @@ internal class MobileWorkspace(
         edit = null
     }
 
-    fun deleteRecord(record: CaptureRecord, onDeleted: () -> Unit) = inboxRequest { api ->
-        withContext(io) { api.delete(record.id) }
-        records = records?.filterNot { it.id == record.id }
-        if (edit?.id == record.id) edit = null
-        onDeleted()
-    }
-
     fun clearInboxError() { inboxError = null }
 
     private fun inboxRequest(action: suspend (CaptureApi) -> Unit) = work {
@@ -342,7 +338,8 @@ internal class MobileWorkspace(
                 401, 403 -> {
                     records = null
                     edit = null
-                    "Access denied. Check the device token in Connection."
+                    if (error.status == 401) "Access denied. Update the phone device token in Connection."
+                    else "Access denied. This operation requires phone access."
                 }
                 404 -> "This drop is no longer in the inbox. Refresh to update the list."
                 409 -> if (error.detail == "capture_deleted") "This drop was deleted on the server."

@@ -6,10 +6,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
 class FakeOutbox : Outbox {
-    private val scopes = mutableMapOf<DeviceConnection, MutableStateFlow<QueueSnapshot>>()
+    private val scopes = mutableMapOf<String, MutableStateFlow<QueueSnapshot>>()
     var enqueueError: Exception? = null
 
-    override fun observe(connection: DeviceConnection) = scopes.getOrPut(connection) { MutableStateFlow(QueueSnapshot()) }
+    override fun observe(connection: DeviceConnection) = scopes.getOrPut(connection.scope) { MutableStateFlow(QueueSnapshot()) }
 
     override suspend fun enqueue(connection: DeviceConnection, capture: CaptureCreate) {
         enqueueError?.let { throw it }

@@ -263,8 +263,8 @@ private fun ConnectionPane(workspace: MobileWorkspace) {
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         SectionTitle("Connection")
         DropPanel {
-            Text("Use the API URL and device token from your Daymote server.")
-            Text("Pending drops are visible with the URL and token that saved them.")
+            Text("Use the API URL and phone device token issued by your Daymote administrator.")
+            Text("Pending drops are kept for the same Daymote workspace and API URL.")
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !workspace.busy,
                 label = { Text("API URL") }, placeholder = { Text("https://example.com/api/v1") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))

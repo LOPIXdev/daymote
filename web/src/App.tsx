@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorMessage, logout, requiresLogin } from './api'
+import { logout, requiresLogin, type Login } from './api'
 import { Icon, Mark } from './Icon'
 import { SignIn } from './SignIn'
 import { Workspace } from './Workspace'
@@ -43,8 +43,8 @@ export function App() {
       .then(() => setShellMessage('The offline app shell is ready on this device.'))
       .catch(() => setShellMessage('The offline app shell could not be installed. Open Daymote online and reload to try again.'))
   }, [])
-  async function connect(token: string, credential: string) {
-    const next = await openSession(token, credential)
+  function connect(login: Login) {
+    const next = openSession(login)
     if (scratch.current.owner !== next.owner) scratch.current = clean()
     scratch.current.owner = next.owner
     setSession(next)
@@ -80,12 +80,12 @@ export function App() {
       <h1>{view === 'Capture' ? 'Capture a thought' : 'Your inbox'}<em>.</em></h1>
       {notice && <p role="alert">{notice}</p>}
       {confirm && <section className="panel confirm" aria-label="Confirm sign out"><h2>Sign out?</h2>
-        <p>Pending drops stay on this device for this owner credential. Unsubmitted typing will be cleared.</p>
+        <p>Pending drops stay on this device for this Daymote workspace. Unsubmitted typing will be cleared.</p>
         <button className="primary" onClick={signOut} disabled={busy}>{busy ? 'Signing out…' : 'Confirm sign out'}</button>
         <button autoFocus disabled={busy} onClick={() => setConfirm(false)}>Stay signed in</button></section>}
       {!session ? <SignIn onLogin={connect}/> : <Workspace key={session.generation} session={session} scratch={scratch.current} online={online} view={view} expire={expire} goInbox={() => setView('Inbox')}/>}
       <details className="help"><summary>Installation &amp; offline capture</summary><p>Open Daymote online once on HTTPS or localhost. Use your browser’s install option when offered. On iPhone, open Safari’s Share menu, choose Add to Home Screen, enable Open as Web App if shown, then tap Add.</p>
-        <p>In a signed-in tab, Save drop keeps a copy on this device until the server confirms it. Return to Daymote or select Retry sync when connected. A new tab or expired session needs an online sign-in with the same owner credential. Clearing site data removes pending drops.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
+        <p>In a signed-in tab, Save drop keeps a copy on this device until the server confirms it. Return to Daymote or select Retry sync when connected. A new tab or expired session needs an online sign-in to the same workspace. Clearing site data removes pending drops.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
     </main>
     <footer><span className="footer-mark">Daymote</span><span>Private thought capture</span></footer>
   </div>

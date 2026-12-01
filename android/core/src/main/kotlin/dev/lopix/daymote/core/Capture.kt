@@ -51,6 +51,13 @@ data class CaptureCreate(
 )
 
 @Serializable
+data class CaptureAcknowledgement(
+    val id: UUID,
+    @SerialName("captured_at") val capturedAt: Instant,
+    @SerialName("received_at") val receivedAt: Instant,
+)
+
+@Serializable
 data class CaptureRecord(
     val id: UUID,
     @SerialName("raw_text") val rawText: String,

@@ -19,19 +19,17 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class DeviceConnection(url: String, internal val token: String, allowDebugHttp: Boolean) {
-    private val config = CaptureApiConfig(url, { token }, allowDebugHttp)
+    private val config = CaptureApiConfig(url, token, allowDebugHttp)
     val url = config.canonicalBaseUrl
-    internal val scope: String
-
-    init {
-        require(Regex("[A-Za-z0-9_-]{43,128}").matches(token)) { "Enter the device token from your Daymote server." }
-        scope = MessageDigest.getInstance("SHA-256").digest("${this.url}\u0000$token".encodeToByteArray())
-            .joinToString("") { "%02x".format(it) }
-    }
+    val role = config.role
+    val scope: String = MessageDigest.getInstance("SHA-256")
+        .digest("daymote-outbox-v2\u0000${this.url}\u0000${config.ownerId}".encodeToByteArray())
+        .joinToString("") { "%02x".format(it) }
 
     fun client() = CaptureApi(config)
 
-    override fun equals(other: Any?): Boolean = other is DeviceConnection && scope == other.scope
+    override fun equals(other: Any?): Boolean = other is DeviceConnection &&
+        scope == other.scope && MessageDigest.isEqual(token.encodeToByteArray(), other.token.encodeToByteArray())
     override fun hashCode(): Int = scope.hashCode()
 }
 
@@ -62,7 +60,9 @@ internal class KeystoreConnectionStore(
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(128, iv))
             cipher.updateAAD(savedUrl.encodeToByteArray())
-            DeviceConnection(savedUrl, cipher.doFinal(it.readBytes()).decodeToString(), allowDebugHttp)
+            val token = cipher.doFinal(it.readBytes()).decodeToString()
+            // SP1 queues lack a verified owner ID. Keep their rows isolated.
+            if (legacyToken.matches(token)) null else DeviceConnection(savedUrl, token, allowDebugHttp)
         }
     }
 
@@ -108,5 +108,8 @@ internal class KeystoreConnectionStore(
         }
     }
 
-    private companion object { const val TRANSFORMATION = "AES/GCM/NoPadding" }
+    private companion object {
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        val legacyToken = Regex("[A-Za-z0-9_-]{43,128}")
+    }
 }

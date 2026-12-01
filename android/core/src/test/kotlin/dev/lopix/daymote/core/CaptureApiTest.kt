@@ -20,7 +20,8 @@ class CaptureApiTest {
     private val clock = Clock.fixed(Instant.parse("2026-11-28T12:20:00.123456789Z"), ZoneOffset.ofHours(3))
     private val draft = CaptureDraft.begin(clock)
     private val raw = "  A short thought 💡\n"
-    private val token = "x".repeat(43)
+    private val owner = "a".repeat(32)
+    private val token = "dm1.$owner.phone.${"b".repeat(32)}.${"x".repeat(43)}"
 
     @Test
     fun `draft keeps its UUID and timezone-aware capture time across payloads`() {
@@ -58,7 +59,7 @@ class CaptureApiTest {
             assertEquals("2026-11-28T12:20:00.123456Z", json.getValue("captured_at").jsonPrimitive.content)
             assertFalse(json.containsKey("text"))
             assertFalse(json.containsKey("received_at"))
-            assertEquals(created.copy(text = "Edited"), retried)
+            assertEquals(created, retried)
         }
     }
 
@@ -67,13 +68,9 @@ class CaptureApiTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("[${record(raw)}]"))
             server.enqueue(MockResponse().setBody(record("Edited")))
-            server.enqueue(MockResponse().setResponseCode(204))
-            var currentToken = token
-            val api = CaptureApi(CaptureApiConfig(server.url("/api/v1/").toString(), { currentToken }, true))
-            assertEquals(draft.id, api.list().single().id)
-            currentToken = "y".repeat(43)
-            assertEquals("Edited", api.edit(draft.id, "Edited").text)
-            api.delete(draft.id)
+            assertEquals(draft.id, api(server).list().single().id)
+            val currentToken = token.substringBeforeLast('.') + "." + "y".repeat(43)
+            assertEquals("Edited", api(server, currentToken).edit(draft.id, "Edited").text)
 
             val get = server.takeRequest()
             assertEquals("GET", get.method)
@@ -84,11 +81,6 @@ class CaptureApiTest {
             assertEquals("/api/v1/captures/${draft.id}", patch.path)
             assertEquals("Bearer $currentToken", patch.getHeader("Authorization"))
             assertEquals("{\"text\":\"Edited\"}", patch.body.readUtf8())
-            val delete = server.takeRequest()
-            assertEquals("DELETE", delete.method)
-            assertEquals(patch.path, delete.path)
-            assertEquals("Bearer $currentToken", delete.getHeader("Authorization"))
-            assertEquals(0L, delete.bodySize)
         }
     }
 
@@ -134,21 +126,44 @@ class CaptureApiTest {
 
     @Test
     fun `cleartext requires debug opt-in and a private or loopback destination`() {
-        CaptureApiConfig("https://example.test/api/v1", { token })
-        CaptureApiConfig("http://192.168.1.2:18470/api/v1/", { token }, allowDebugHttp = true)
+        CaptureApiConfig("https://example.test/api/v1", token)
+        CaptureApiConfig("http://192.168.1.2:18470/api/v1/", token, allowDebugHttp = true)
         assertThrows(IllegalArgumentException::class.java) {
-            CaptureApiConfig("http://192.168.1.2:18470/api/v1", { token })
+            CaptureApiConfig("http://192.168.1.2:18470/api/v1", token)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            CaptureApiConfig("http://example.test/api/v1", { token }, allowDebugHttp = true)
+            CaptureApiConfig("http://example.test/api/v1", token, allowDebugHttp = true)
         }
         assertThrows(IllegalArgumentException::class.java) {
-            CaptureApiConfig("https://example.test/api/v1?unexpected=true", { token })
+            CaptureApiConfig("https://example.test/api/v1?unexpected=true", token)
         }
     }
 
-    private fun api(server: MockWebServer): CaptureApi =
-        CaptureApi(CaptureApiConfig(server.url("/api/v1").toString(), { token }, allowDebugHttp = true))
+    @Test
+    fun `capture only accepts a minimal matching receipt and keeps authorization errors redacted`() {
+        MockWebServer().use { server ->
+            val captureToken = token.replace(".phone.", ".capture.")
+            val api = api(server, captureToken)
+            val payload = draft.payload(CaptureSource.WEAR, InputType.TEXT, raw)
+            fun receipt(id: UUID) =
+                """{"id":"$id","captured_at":"${payload.capturedAt}","received_at":"${payload.capturedAt}"}"""
+            server.enqueue(MockResponse().setResponseCode(201).setBody(receipt(payload.id)))
+            server.enqueue(MockResponse().setResponseCode(200).setBody(receipt(UUID.randomUUID())))
+            server.enqueue(MockResponse().setResponseCode(401).setBody("""{"detail":"unauthorized"}"""))
+            server.enqueue(MockResponse().setResponseCode(403).setBody("""{"detail":"$captureToken"}"""))
+            assertEquals(payload.id, api.create(payload).id)
+            assertThrows(ProtocolException::class.java) { api.create(payload) }
+            assertEquals(401, assertThrows(CaptureApiException::class.java) { api.create(payload) }.status)
+            val denied = assertThrows(CaptureApiException::class.java) { api.list() }
+            assertEquals(403, denied.status)
+            assertEquals(null, denied.detail)
+            val sent = server.takeRequest()
+            assertEquals("Bearer $captureToken", sent.getHeader("Authorization"))
+        }
+    }
+
+    private fun api(server: MockWebServer, credential: String = token): CaptureApi =
+        CaptureApi(CaptureApiConfig(server.url("/api/v1").toString(), credential, allowDebugHttp = true))
 
     private fun record(text: String, id: UUID = draft.id): String = """
         {

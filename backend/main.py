@@ -10,8 +10,11 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Respons
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, StringConstraints, field_validator
+from starlette.concurrency import run_in_threadpool
 
-from backend.auth import API_PREFIX, Settings, login, logout, require_capture_access, require_origin
+from backend.auth import (
+    API_PREFIX, Permission, Principal, Settings, login, logout, require_access, require_origin, verify_device,
+)
 from backend.storage import Storage, utc_stamp
 
 MAX_REQUEST_BYTES = 256 * 1024
@@ -80,6 +83,7 @@ async def lifespan(application: FastAPI):
     settings = Settings.from_environment()
     storage = Storage(settings.db_path)
     storage.initialize()
+    storage.activate_session_key(settings.session_key_id())
     application.state.settings = settings
     application.state.storage = storage
     yield
@@ -90,13 +94,18 @@ app = FastAPI(
     openapi_url=None, redirect_slashes=False,
 )
 api = APIRouter(prefix=API_PREFIX, redirect_slashes=False)
-captures = APIRouter(prefix="/captures", dependencies=[Depends(require_capture_access)])
+# Temporary authenticated bridge for the inherited text clients, through SP2.3.
+captures = APIRouter(prefix="/captures")
+CaptureWriter = Annotated[Principal, Depends(require_access(Permission.CREATE))]
+CaptureReader = Annotated[Principal, Depends(require_access(Permission.READ))]
+CaptureEditor = Annotated[Principal, Depends(require_access(Permission.EDIT))]
+CaptureDeleter = Annotated[Principal, Depends(require_access(Permission.DELETE))]
 
 
 @app.middleware("http")
 async def prevent_private_response_caching(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith(API_PREFIX + "/"):
+    if request.url.path == API_PREFIX or request.url.path.startswith(API_PREFIX + "/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -130,8 +139,13 @@ def web_logout(request: Request) -> Response:
     return logout(request)
 
 
+@api.get("/auth/device")
+def device_enrollment(request: Request) -> dict[str, str | None]:
+    return verify_device(request)
+
+
 @captures.post("", status_code=201)
-def create_capture(request: Request, response: Response, body: CaptureCreate) -> dict[str, str]:
+def create_capture(request: Request, response: Response, principal: CaptureWriter, body: CaptureCreate) -> dict[str, str]:
     fields = {
         "id": str(body.id),
         "raw_text": body.raw_text,
@@ -141,30 +155,36 @@ def create_capture(request: Request, response: Response, body: CaptureCreate) ->
         "input_type": body.input_type,
     }
     original = json.dumps(fields, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-    result, record = request.app.state.storage.create_capture(fields, sha256(original.encode("ascii")).digest())
+    result, record = request.app.state.storage.create_capture(
+        principal.owner_id, fields, sha256(original.encode("ascii")).digest(),
+    )
+    can_read = Permission.READ in principal.permissions
     if record is None:
-        raise HTTPException(409, result)
+        raise HTTPException(409, result if can_read else "capture_id_conflict")
     if result == "existing":
         response.status_code = 200
-    return record
+    if can_read:
+        return record
+    return {key: record[key] for key in ("id", "captured_at", "received_at")}
 
 
 @captures.get("")
-def list_captures(request: Request) -> list[dict[str, str]]:
-    return request.app.state.storage.list_captures()
+def list_captures(request: Request, principal: CaptureReader) -> list[dict[str, str]]:
+    return request.app.state.storage.list_captures(principal.owner_id)
 
 
 @captures.patch("/{capture_id}")
-def edit_capture(request: Request, capture_id: UUID, body: CaptureEdit) -> dict[str, str]:
-    record = request.app.state.storage.edit_capture(str(capture_id), body.text)
+def edit_capture(request: Request, principal: CaptureEditor, capture_id: UUID, body: CaptureEdit) -> dict[str, str]:
+    record = request.app.state.storage.edit_capture(principal.owner_id, str(capture_id), body.text)
     if record is None:
         raise HTTPException(404, "capture_not_found")
     return record
 
 
-@captures.delete("/{capture_id}", status_code=204, dependencies=[Depends(require_empty_body)])
-def delete_capture(request: Request, capture_id: UUID) -> Response:
-    request.app.state.storage.delete_capture(str(capture_id))
+@captures.delete("/{capture_id}", status_code=204)
+async def delete_capture(request: Request, principal: CaptureDeleter, capture_id: UUID) -> Response:
+    await require_empty_body(request)
+    await run_in_threadpool(request.app.state.storage.delete_capture, principal.owner_id, str(capture_id))
     return Response(status_code=204)
 
 
