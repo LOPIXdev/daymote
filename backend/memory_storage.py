@@ -62,8 +62,10 @@ class MemoryStore:
         self.journal_zone = iana_zone(journal_zone)
 
     def create_memory(
-        self, owner_id: str, memory: MemoryCreate, *, review: InitialReview | None = None,
+        self, owner_id: str, memory: MemoryCreate, *, review: InitialReview | None = None, uploader: str | None = None,
     ) -> tuple[str, dict | None]:
+        """Create or replay a memory. For an attachment-bearing memory, `uploader` (a device ID, or None for the
+        owner session) becomes the principal allowed to upload. An identical replay while pending rebinds it."""
         if review is not None and memory.assets:
             raise ValueError("An initial review requires a ready memory.")
         initial, fingerprint = initial_payload(memory, review)
@@ -75,7 +77,10 @@ class MemoryStore:
             if existing is not None:
                 if existing["create_hash"] != fingerprint:
                     return "memory_id_conflict", None
-                return "existing", memory_record(db, identity)
+                record = memory_record(db, identity)
+                if record["state"] == "pending":
+                    bind_uploader(db, identity, uploader)
+                return "existing", record
 
             assets = initial["assets"]
             if assets:
@@ -90,6 +95,8 @@ class MemoryStore:
             insert_memory(db, owner_id, initial, fingerprint, received_at)
             if review is not None:
                 seed_revision(db, identity, review, received_at, str(uuid4()), "owner_manual")
+            if assets:
+                bind_uploader(db, identity, uploader)
             return "created", memory_record(db, identity)
 
     def get_memory(self, owner_id: str, memory_id: UUID, *, include_pending: bool = False) -> dict | None:
@@ -302,6 +309,13 @@ def revision_record(db: sqlite3.Connection, parent: tuple[str, str], revision_id
     return db.execute(
         "SELECT * FROM memory_revisions WHERE owner_id = ? AND memory_id = ? AND id = ?", (*parent, revision_id)
     ).fetchone()
+
+
+def bind_uploader(db: sqlite3.Connection, identity: tuple[str, str], device_id: str | None) -> None:
+    db.execute("""
+        INSERT INTO media_uploaders (owner_id, memory_id, device_id) VALUES (?, ?, ?)
+        ON CONFLICT (owner_id, memory_id) DO UPDATE SET device_id = excluded.device_id
+        """, (*identity, device_id))
 
 
 def mark_ready(db: sqlite3.Connection, identity: tuple[str, str, str], size: int, sha256_hex: str) -> str:

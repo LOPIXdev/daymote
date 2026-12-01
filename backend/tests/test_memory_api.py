@@ -263,20 +263,25 @@ class MemoryApiTest(unittest.TestCase):
                 self.expect(client.get(API, headers=phone, params=params), 422, "invalid_request")
             self.assertEqual(self.expect(client.get(API, headers=phone, params=DAY), 200)["items"], [])
 
-    def test_valid_media_manifest_is_deferred_and_pending_metadata_is_not_public(self):
-        item = payload(
-            capture_method="media_import", original_text=None,
-            assets=[{"id": str(uuid4()), "kind": "image", "display_filename": "fixture.png",
-                     "mime_type": "image/png", "size_bytes": 4, "sha256": "a" * 64}],
-        )
+    def test_media_manifest_declares_a_pending_memory_that_is_not_public(self):
+        asset = {"id": str(uuid4()), "kind": "image", "display_filename": "fixture.png",
+                 "mime_type": "image/png", "size_bytes": 4, "sha256": "a" * 64}
+        item = payload(capture_method="media_import", original_text=None, assets=[asset])
         path = f"{API}/{item['id']}"
         with TestClient(app) as client:
             phone = self.device()
             owner = self.login(client)
-            self.expect(client.post(API, headers=phone, json=item), 422, "media_upload_unavailable")
             self.expect(client.post(API, headers=phone, json={**item, "assets": []}), 422, "invalid_request")
+            self.expect(client.post(API, headers=phone, json={**item, "assets": [{**asset, "size_bytes": 15 * 2**20 + 1}]}),
+                        422, "media_limit_exceeded")
+            self.expect(client.post(API, headers=phone, json={**item, "initial_review": {"text": "Not allowed"}}),
+                        422, "invalid_request")
             self.assertIsNone(app.state.memories.get_memory(self.storage.owner_id(), UUID(item["id"]), include_pending=True))
-            app.state.memories.create_memory(self.storage.owner_id(), MemoryCreate.model_validate(item))
+            declared = self.expect(client.post(API, headers=phone, json=item), 201)
+            self.assertEqual((declared["id"], declared["state"]), (item["id"], "pending"))
+            self.assertEqual(declared["assets"], [{"id": asset["id"], "state": "pending", "failure": None,
+                                                   "size_bytes": 4, "sha256": "a" * 64}])
+            self.assertEqual(self.expect(client.post(API, headers=phone, json=item), 200), declared)
             self.expect(client.get(path, headers=phone), 404, "memory_not_found")
             self.assertEqual(self.expect(client.get(API, headers=phone, params=DAY), 200)["items"], [])
             self.expect(client.delete(path, headers=owner), 204)

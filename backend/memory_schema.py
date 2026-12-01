@@ -150,3 +150,19 @@ def create_media_schema(db: sqlite3.Connection) -> None:
         WHEN NOT EXISTS (SELECT 1 FROM memory_assets WHERE owner_id = NEW.owner_id AND id = NEW.asset_id AND state = 'pending')
         BEGIN SELECT RAISE(ABORT, 'Only a pending attachment can receive an upload'); END
         """)
+
+
+def create_uploader_schema(db: sqlite3.Connection) -> None:
+    """Schema version 7 records which authenticated principal may upload a pending memory's attachments.
+
+    A NULL device means the owner browser session declared it. The owner session may always upload.
+    """
+    db.execute("""
+        CREATE TABLE media_uploaders (
+            owner_id TEXT NOT NULL,
+            memory_id TEXT NOT NULL,
+            device_id TEXT CHECK (device_id IS NULL OR (length(device_id) = 32 AND device_id NOT GLOB '*[^0-9a-f]*')),
+            PRIMARY KEY (owner_id, memory_id),
+            FOREIGN KEY (owner_id, memory_id) REFERENCES memories(owner_id, id) ON DELETE CASCADE
+        ) STRICT
+        """)

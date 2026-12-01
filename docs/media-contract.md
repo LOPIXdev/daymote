@@ -1,8 +1,8 @@
 # Daymote media contract
 
-SP3.1 adds the server-side private storage for original photo, audio and video files. It implements storage, lifecycle and recovery only. There is still no public media route, upload endpoint or client capture; SP3.2 adds authenticated transfer on top of this service and SP3.3 the client transfer queues. The attachment manifest itself is defined in the [storage contract](memory-contract.md).
+SP3.1 added the server-side private storage for original photo, audio and video files, with its lifecycle and recovery. SP3.2 adds authenticated HTTP transfer and retrieval on top of it; the routes, receipts and authorization are in the [API contract](api.md#media-transfer-sp32). SP3.3 adds the client transfer queues. There is no public or unauthenticated media URL. The attachment manifest itself is defined in the [storage contract](memory-contract.md).
 
-Implementation: `backend/media_policy.py` (`MediaPolicy`, root checks, `signature_matches`) and `backend/media_storage.py` (`MediaRoot`, `MediaStore`, `MediaError`, `ReconcileReport`). Tests: `backend/tests/test_media_storage.py`.
+Implementation: `backend/media_policy.py` (`MediaPolicy`, root checks, `signature_matches`), `backend/media_storage.py` (`MediaRoot`, `MediaStore`, `MediaError`, `ReconcileReport`) and `backend/media_api.py` (routes). Tests: `backend/tests/test_media_storage.py` and `backend/tests/test_media_api.py`.
 
 ## Storage root and layout
 
@@ -39,11 +39,11 @@ Readiness stays on `memory_assets.state` (`pending` or `ready`), so the SP2 cont
 
 `MediaStore.store_original(owner, memory, asset, chunks)`:
 
-1. In one transaction: resolve the asset by owner, memory and asset ID together; refuse an active attempt (`upload_in_progress`); check limits, quotas and free space; record a new staging attempt. An attempt older than `stale_staging_seconds` is taken over and its staging file removed.
+1. In one transaction: resolve the asset by owner, memory and asset ID together; check that the caller is the bound uploader (`upload_not_authorized`); compare the request's `Content-Type` and any `Content-Length` with the manifest before reading a byte; refuse an active attempt (`upload_in_progress`); check limits, quotas and free space; record a new staging attempt. An attempt older than `stale_staging_seconds` is taken over and its staging file removed.
 2. Stream chunks into a new staging file opened exclusively, hashing as it goes. Stop as soon as the byte count passes the declared size. Check the signature once the first 64 bytes are available. Flush and `fsync`.
 3. Require the exact declared size, the declared SHA-256 and a signature matching the declared MIME type.
-4. Rename the staging file to the final object path and sync the directory where supported.
-5. In one transaction: if the asset still exists, delete the attempt and mark it ready; the memory becomes ready when its last asset is ready.
+4. Fence: if the asset was deleted (`asset_not_found`) or a newer attempt now owns it (`upload_superseded`), discard the staging file. Otherwise rename it to the final object path and sync the directory where supported.
+5. In one transaction: if the asset still exists and this attempt still owns it, delete the attempt and mark it ready; the memory becomes ready when its last asset is ready. If it was taken over after the rename, report `upload_superseded` without marking anything ready. The final file then holds bytes already verified against the manifest, so the active attempt or the next reconciliation completes the asset.
 
 Any rejection removes the staging file and records `failed`. A ready asset is never written again.
 
@@ -86,10 +86,11 @@ All limits live in `MediaPolicy`:
 | Total ready + staging (`DAYMOTE_MEDIA_QUOTA_BYTES`) | 2 GiB |
 | Concurrent staging (`DAYMOTE_MEDIA_STAGING_QUOTA_BYTES`) | 512 MiB |
 | Free-space reserve kept on the volume | 64 MiB |
-| Attempt considered stale | 15 minutes |
+| One upload must finish within (`upload_deadline_seconds`) | 10 minutes |
+| Attempt considered stale and taken over | 15 minutes |
 | Streaming chunk size | 64 KiB |
 
-Quotas count declared sizes in SQLite: all ready assets plus active staging attempts. Startup refuses invalid quota values, a staging quota below one maximum video, or a total quota below the staging quota. `MediaPolicy.check_manifest` rejects declarations that could never be stored; SP3.2 must call it before it accepts a manifest. The service also checks the asset's kind limit before writing.
+The upload deadline must be shorter than the stale threshold, so a takeover can only happen after the previous attempt's own deadline has expired. The fence in step 4 and step 5 still protects an attempt whose process stalled past both. Quotas count declared sizes in SQLite: all ready assets plus active staging attempts. Startup refuses invalid quota values, a staging quota below one maximum video, or a total quota below the staging quota. `MediaPolicy.check_manifest` rejects declarations that could never be stored; the create route applies it before accepting a manifest (`422 media_limit_exceeded`). The service also checks the asset's kind limit before writing.
 
 ## Formats and signatures
 
@@ -113,16 +114,20 @@ Originals are stored byte for byte. Nothing converts, transcodes, strips EXIF or
 
 ## Errors
 
-`MediaError.code` is a stable, content-free identifier. Suggested HTTP mapping for SP3.2:
+`MediaError.code` is a stable, content-free identifier. The HTTP routes map it as follows; the [API contract](api.md#media-transfer-sp32) lists every status:
 
 | Code | Meaning | Suggested status |
 | --- | --- | --- |
 | `asset_not_found` | No such asset for this owner and memory, deleted, or not readable yet | 404 |
+| `upload_not_authorized` | The caller is not the bound uploader | 403 for reader devices, otherwise 404 `asset_not_found` |
+| `upload_superseded` | A newer attempt took over this one | 409 |
+| `unsupported_media_type` | Request `Content-Type` differs from the manifest | 415 |
+| `upload_timeout` | The upload deadline expired; recorded as `failed: interrupted` | 408 |
 | `upload_in_progress` | Another active attempt holds the asset | 409 |
 | `asset_conflict` | Different bytes for an asset that is already ready | 409 |
 | `size_mismatch`, `digest_mismatch` | Bytes differ from the manifest | 422 |
 | `type_mismatch` | Signature does not match the declared MIME type | 415 |
-| `too_large` | Declared size exceeds the kind limit | 413 |
+| `too_large` | Declared size exceeds the kind limit | 413 `media_too_large` |
 | `quota_exceeded` | Total or staging quota would be exceeded | 507 |
 | `insufficient_storage` | Free space below the reserve | 507 |
 | `write_failed` | Local write, flush, rename or source stream failure | 503 |

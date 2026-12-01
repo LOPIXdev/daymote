@@ -40,7 +40,8 @@ M4A = b"\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00M4A isom" + bytes(60)
 WEBM = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x84webm" + bytes(60)
 POLICY = MediaPolicy(
     kind_limits={"image": 4096, "audio": 4096, "video": 8192}, max_bytes_per_memory=16384, quota_bytes=32768,
-    staging_quota_bytes=8192, free_space_reserve_bytes=0, stale_staging_seconds=60, chunk_bytes=16,
+    staging_quota_bytes=8192, free_space_reserve_bytes=0, stale_staging_seconds=60, upload_deadline_seconds=30,
+    chunk_bytes=16,
 )
 
 
@@ -286,6 +287,44 @@ class MediaStorageTest(unittest.TestCase):
         self.assertEqual(self.media.store_original(self.owner, item.id, audio.id, chunked(OGG)).memory_state, "ready")
         self.assertFalse(abandoned.exists())
         self.assertEqual(self.read(item.id, audio.id), OGG)
+
+    def test_an_older_attempt_resuming_after_takeover_can_never_claim_the_asset(self) -> None:
+        photo, audio = manifest(PNG), manifest(MP3, "audio", "audio/mpeg")
+        item = self.declare(photo, audio)
+        outcome = []
+
+        def resumes_after_takeover():
+            yield PNG[:16]
+            self.now += timedelta(seconds=POLICY.stale_staging_seconds + 1)
+            outcome.append(self.media.store_original(self.owner, item.id, photo.id, chunked(PNG)).status)
+            yield PNG[16:]
+
+        with self.assertRaises(MediaError) as superseded:
+            self.media.store_original(self.owner, item.id, photo.id, resumes_after_takeover())
+        self.assertEqual((superseded.exception.code, outcome), ("upload_superseded", ["stored"]))
+        self.assertEqual(self.media.status(self.owner, item.id, photo.id), {"state": "ready", "failure": None})
+        self.assertEqual(self.files("staging"), [])
+
+        # Taken over after the old attempt renamed its verified file but before its ready commit.
+        def take_over(_path):
+            with self.storage.connection(write=True) as db:
+                db.execute("UPDATE asset_uploads SET staging_key = ?, started_at = ? WHERE owner_id = ? AND asset_id = ?",
+                           (uuid4().hex, "2026-12-01T10:00:00.000000Z", self.owner, str(audio.id)))
+
+        with patch("backend.media_storage.sync_directory", side_effect=take_over), self.assertRaises(MediaError) as late:
+            self.media.store_original(self.owner, item.id, audio.id, chunked(MP3))
+        self.assertEqual(late.exception.code, "upload_superseded")
+        self.assertEqual(self.media.status(self.owner, item.id, audio.id)["state"], "staging")
+        self.assertIsNone(self.memories.get_memory(self.owner, item.id))
+        # The renamed file holds verified manifest bytes, so recovery completes the asset without new input.
+        self.assertEqual(self.media.reconcile().promoted, [str(audio.id)])
+        self.assertTrue(self.read(item.id, photo.id) == PNG and self.read(item.id, audio.id) == MP3)
+
+    def test_upload_deadline_is_shorter_than_the_takeover_threshold(self) -> None:
+        for deadline, stale in ((900, 900), (901, 900), (0, 900)):
+            with self.assertRaises(RuntimeError):
+                MediaPolicy(upload_deadline_seconds=deadline, stale_staging_seconds=stale)
+        self.assertLess(MediaPolicy().upload_deadline_seconds, MediaPolicy().stale_staging_seconds)
 
     def test_reconcile_recovers_each_crash_window(self) -> None:
         interrupted, promoted, corrupt, active = (manifest(data) for data in (PNG, PNG[:-1] + b"a", PNG[:-1] + b"b", PNG[:-1] + b"c"))

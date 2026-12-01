@@ -10,6 +10,8 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 REPOSITORY = Path(__file__).resolve().parents[1]
 SNIFF_BYTES = 64
+# Route-level ceiling for one raw upload body. The service enforces the exact declared size within it.
+MAX_MEDIA_BODY = 80 * MIB
 
 
 @dataclass(frozen=True)
@@ -23,12 +25,18 @@ class MediaPolicy:
     staging_quota_bytes: int = 512 * MIB
     free_space_reserve_bytes: int = 64 * MIB
     stale_staging_seconds: int = 15 * 60
+    upload_deadline_seconds: int = 10 * 60
     chunk_bytes: int = 64 * 1024
 
     def __post_init__(self) -> None:
         largest = max(self.kind_limits.values())
         if not 0 < largest <= self.staging_quota_bytes <= self.quota_bytes:
             raise RuntimeError("Media quotas must allow at least one largest original and staging within the total.")
+        if largest > MAX_MEDIA_BODY:
+            raise RuntimeError("Per-kind limits cannot exceed the upload route body limit.")
+        if not 0 < self.upload_deadline_seconds < self.stale_staging_seconds:
+            # A takeover is only possible after the previous attempt's own deadline has expired.
+            raise RuntimeError("The upload deadline must be shorter than the stale attempt threshold.")
         if not 0 < self.max_bytes_per_memory <= self.quota_bytes or self.max_assets_per_memory < 1:
             raise RuntimeError("Per-memory media limits must be positive and within the total quota.")
 

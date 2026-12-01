@@ -118,12 +118,19 @@ class MediaRoot:
 class OriginalFile:
     """An open, size-checked handle on a ready original. Stream it with `chunks()` and close it."""
 
-    def __init__(self, handle: BinaryIO, size: int, mime_type: str, digest: str, chunk_bytes: int) -> None:
+    def __init__(
+        self, handle: BinaryIO, size: int, mime_type: str, digest: str, chunk_bytes: int, display_filename: str = "",
+    ) -> None:
         self.handle, self.size, self.mime_type, self.sha256 = handle, size, mime_type, digest
+        self.display_filename = display_filename
         self._chunk_bytes = chunk_bytes
 
-    def chunks(self) -> Iterator[bytes]:
-        while chunk := self.handle.read(self._chunk_bytes):
+    def chunks(self, start: int = 0, end: int | None = None) -> Iterator[bytes]:
+        """Yield bytes from `start` through `end` inclusive (default: to the end)."""
+        remaining = (self.size if end is None else end + 1) - start
+        self.handle.seek(start)
+        while remaining > 0 and (chunk := self.handle.read(min(self._chunk_bytes, remaining))):
+            remaining -= len(chunk)
             yield chunk
 
     def close(self) -> None:
@@ -159,7 +166,8 @@ class MediaStore:
         """Open a ready original of a ready memory. Pending, staging and failed assets are never readable."""
         with self.storage.connection() as db:
             row = db.execute("""
-                SELECT a.storage_key, a.size_bytes, a.mime_type, a.sha256, a.state, m.state AS memory_state
+                SELECT a.storage_key, a.size_bytes, a.mime_type, a.sha256, a.display_filename, a.state,
+                       m.state AS memory_state
                 FROM memory_assets a JOIN memories m ON m.owner_id = a.owner_id AND m.id = a.memory_id
                 WHERE a.owner_id = ? AND a.memory_id = ? AND a.id = ?
                 """, (owner_id, str(memory_id), str(asset_id))).fetchone()
@@ -173,14 +181,47 @@ class MediaStore:
         if os.fstat(descriptor).st_size != row["size_bytes"]:
             handle.close()
             raise MediaError("original_unavailable")
-        return OriginalFile(handle, row["size_bytes"], row["mime_type"], row["sha256"], self.policy.chunk_bytes)
+        return OriginalFile(handle, row["size_bytes"], row["mime_type"], row["sha256"], self.policy.chunk_bytes,
+                            row["display_filename"])
+
+    def may_upload(self, owner_id: str, memory_id: UUID, uploader: str | None) -> bool:
+        """The owner session may upload any pending memory; a device only the memory bound to it."""
+        with self.storage.connection() as db:
+            return uploader_allowed(db, (owner_id, str(memory_id)), uploader)
+
+    def receipt(self, owner_id: str, memory_id: UUID) -> dict | None:
+        """A content-free media status receipt: identity, times, memory state and each asset's lifecycle state."""
+        parent = (owner_id, str(memory_id))
+        with self.storage.connection() as db:
+            memory = db.execute(
+                "SELECT id, captured_at, received_at, state FROM memories WHERE owner_id = ? AND id = ?", parent,
+            ).fetchone()
+            if memory is None:
+                return None
+            assets = db.execute("""
+                SELECT a.id, a.state, a.size_bytes, a.sha256, u.state AS upload_state, u.failure
+                FROM memory_assets a LEFT JOIN asset_uploads u ON u.owner_id = a.owner_id AND u.asset_id = a.id
+                WHERE a.owner_id = ? AND a.memory_id = ? ORDER BY a.id
+                """, parent).fetchall()
+        return {
+            **dict(memory),
+            "assets": [{
+                "id": row["id"], "state": "ready" if row["state"] == "ready" else row["upload_state"] or "pending",
+                "failure": row["failure"], "size_bytes": row["size_bytes"], "sha256": row["sha256"],
+            } for row in assets],
+        }
 
     # -- writes --------------------------------------------------------------------------------------------------
 
-    def store_original(self, owner_id: str, memory_id: UUID, asset_id: UUID, chunks: Iterable[bytes]) -> StoreResult:
+    def store_original(
+        self, owner_id: str, memory_id: UUID, asset_id: UUID, chunks: Iterable[bytes], *,
+        uploader: str | None = None, declared_length: int | None = None, content_type: str | None = None,
+    ) -> StoreResult:
         """Stream one original into staging, verify it against the manifest and promote it atomically.
 
-        The caller supplies bounded chunks. At most the declared size plus one chunk is ever read before rejection.
+        `uploader` is the authenticated device ID, or None for the owner session. `declared_length` and
+        `content_type` are the request's framing claims, checked before any byte is read. The caller supplies bounded
+        chunks; at most the declared size plus one chunk is read before rejection.
         """
         identity = (owner_id, str(memory_id), str(asset_id))
         previous = None
@@ -188,6 +229,12 @@ class MediaStore:
             row = asset_row(db, identity)
             if row is None:
                 raise MediaError("asset_not_found")
+            if not uploader_allowed(db, identity[:2], uploader):
+                raise MediaError("upload_not_authorized")
+            if content_type is not None and content_type != row["mime_type"]:
+                raise MediaError("unsupported_media_type")
+            if declared_length is not None and declared_length != row["size_bytes"]:
+                raise MediaError("asset_conflict" if row["state"] == "ready" else "size_mismatch")
             if row["state"] != "ready":
                 if row["upload_state"] == "staging" and not self._stale(row["started_at"]):
                     raise MediaError("upload_in_progress")
@@ -208,6 +255,10 @@ class MediaStore:
         staging = self.root.staging_path(staging_key)
         try:
             size, digest = self._write_verified(staging, row, chunks)
+            lost = self._fence(identity, staging_key)
+            if lost is not None:
+                # The memory was deleted, or a newer attempt took over while this one was streaming.
+                raise MediaError(lost)
             final = self.root.object_path(row["storage_key"], create_parent=True)
             os.replace(staging, final)
             sync_directory(final.parent)
@@ -229,6 +280,10 @@ class MediaStore:
                 deleted = False
                 if current["state"] == "ready":
                     return StoreResult("existing", memory_state(db, identity))
+                if current["upload_state"] != "staging" or current["staging_key"] != staging_key:
+                    # Superseded after the rename. The final file holds verified, manifest-identical bytes, so the
+                    # active attempt or reconciliation can complete it; this attempt must not claim readiness.
+                    raise MediaError("upload_superseded")
                 db.execute("DELETE FROM asset_uploads WHERE owner_id = ? AND asset_id = ?", (owner_id, identity[2]))
                 state = mark_ready(db, identity, size, digest)
         if deleted:
@@ -388,8 +443,22 @@ class MediaStore:
         with self.storage.connection() as db:
             return StoreResult("existing", memory_state(db, (db_row["owner_id"], db_row["memory_id"], db_row["id"])))
 
+    def _fence(self, identity: tuple[str, str, str], staging_key: str) -> str | None:
+        """None while this attempt still owns the asset; otherwise the reason it lost ownership."""
+        with self.storage.connection() as db:
+            row = asset_row(db, identity)
+        if row is None:
+            return "asset_not_found"
+        if (row["upload_state"], row["staging_key"]) != ("staging", staging_key):
+            return "upload_superseded"
+        return None
+
     def _fail(self, owner_id: str, asset_id: str, staging_key: str, code: str) -> None:
-        failure = code if code in {"size_mismatch", "digest_mismatch", "type_mismatch", "too_large"} else "write_failed"
+        if code == "upload_superseded":
+            return
+        failure = {"upload_timeout": "interrupted"}.get(code, code)
+        if failure not in {"size_mismatch", "digest_mismatch", "type_mismatch", "too_large", "interrupted"}:
+            failure = "write_failed"
         with self.storage.connection(write=True) as db:
             db.execute("""
                 UPDATE asset_uploads SET state = 'failed', failure = ?
@@ -409,6 +478,13 @@ def asset_row(db: sqlite3.Connection, identity: tuple[str, str, str]) -> sqlite3
         FROM memory_assets a LEFT JOIN asset_uploads u ON u.owner_id = a.owner_id AND u.asset_id = a.id
         WHERE a.owner_id = ? AND a.memory_id = ? AND a.id = ?
         """, identity).fetchone()
+
+
+def uploader_allowed(db: sqlite3.Connection, parent: tuple[str, str], uploader: str | None) -> bool:
+    if uploader is None:
+        return True
+    row = db.execute("SELECT device_id FROM media_uploaders WHERE owner_id = ? AND memory_id = ?", parent).fetchone()
+    return row is not None and row["device_id"] == uploader
 
 
 def memory_state(db: sqlite3.Connection, identity: tuple[str, str, str]) -> str:

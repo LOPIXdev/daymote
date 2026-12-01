@@ -33,6 +33,21 @@ class CaptureReceipt(BaseModel):
     received_at: UtcStamp
 
 
+class AssetStatus(BaseModel):
+    id: UUID
+    state: Literal["pending", "staging", "failed", "ready"]
+    failure: str | None
+    size_bytes: int
+    sha256: str
+
+
+class MediaReceipt(CaptureReceipt):
+    """Content-free receipt for attachment-bearing memories, safe for the capture-only uploader."""
+
+    state: Literal["pending", "ready"]
+    assets: list[AssetStatus]
+
+
 class RevisionResponse(BaseModel):
     id: UUID
     kind: Literal["manual", "accepted"]
@@ -153,15 +168,26 @@ def decode_cursor(value: str, key: bytes, owner: str, zone: str, first: date, la
 
 
 @router.post("", status_code=201, dependencies=[Depends(require_json)])
-def create_memory(request: Request, response: Response, principal: Writer, body: CreateMemory) -> MemoryResponse | CaptureReceipt:
+def create_memory(
+    request: Request, response: Response, principal: Writer, body: CreateMemory,
+) -> MemoryResponse | MediaReceipt | CaptureReceipt:
     if body.assets:
-        raise HTTPException(422, "media_upload_unavailable")
-    result, record = request.app.state.memories.create_memory(principal.owner_id, body, review=body.initial_review)
+        try:
+            request.app.state.media.policy.check_manifest(body.assets)
+        except ValueError:
+            raise HTTPException(422, "media_limit_exceeded") from None
+        if body.initial_review is not None:
+            raise HTTPException(422, "invalid_request")
+    result, record = request.app.state.memories.create_memory(
+        principal.owner_id, body, review=body.initial_review, uploader=principal.device_id,
+    )
     can_read = Permission.READ in principal.permissions
     if record is None:
         raise HTTPException(409, result if can_read else "memory_id_conflict")
     if result == "existing":
         response.status_code = 200
+    if record["assets"] and (record["state"] == "pending" or not can_read):
+        return MediaReceipt.model_validate(request.app.state.media.receipt(principal.owner_id, body.id))
     if can_read:
         return MemoryResponse.model_validate(record)
     return CaptureReceipt(id=record["id"], captured_at=record["captured_at"], received_at=record["received_at"])

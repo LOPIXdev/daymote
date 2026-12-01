@@ -6,12 +6,16 @@ SP2.3 makes `/api/v1/memories` the canonical resource and SP2.4 makes it the onl
 
 | Method and path | Owner browser | Phone bearer | Wear or Shortcut bearer | Success |
 | --- | --- | --- | --- | --- |
-| `POST /api/v1/memories` | Full record | Full record | Receipt only | `201` new, `200` identical replay |
+| `POST /api/v1/memories` | Full record, or media receipt while pending | Full record, or media receipt while pending | Receipt only (media receipt with attachments) | `201` new, `200` identical replay |
 | `GET /api/v1/memories` | Read | Read | Denied | `200` paged result |
 | `GET /api/v1/memories/{id}` | Read | Read | Denied | `200` ready record |
 | `POST /api/v1/memories/{id}/revisions` | Edit | Edit | Denied | `201` manual revision |
 | `GET /api/v1/memories/{id}/revisions/{revision_id}` | Read | Read | Denied | `200` manual or accepted revision |
 | `DELETE /api/v1/memories/{id}` | Delete | Denied | Denied | `204` empty |
+| `PUT /api/v1/memories/{id}/assets/{asset_id}/content` | Any pending memory | Memories it declared | Memories it declared | `201` stored, `200` identical replay |
+| `GET /api/v1/memories/{id}/status` | Any | Any | Memories it declared | `200` media receipt |
+| `POST /api/v1/memories/{id}/finalize` | Any | Any | Memories it declared | `200` ready media receipt |
+| `GET`/`HEAD /api/v1/memories/{id}/assets/{asset_id}/content` | Read | Read | Denied | `200` or `206` original bytes |
 
 Browser reads require the session cookie and `X-CSRF-Token`. Browser mutations also require the configured `Origin`. Supplying an Authorization header selects device authentication. The server takes the owner from the authenticated principal and never from a client field. Denied operations reveal no memory or revision data.
 
@@ -65,17 +69,55 @@ An owner deletion records a tombstone even for an unseen ID and returns `204` on
 | `400` | `unexpected_request_body` | Nonempty delete body |
 | `401` | `unauthorized` | Missing, invalid, expired, revoked or foreign credential |
 | `403` | `insufficient_scope`, `invalid_csrf_token`, `origin_not_allowed` | Operation or browser request denied |
-| `404` | `memory_not_found`, `revision_not_found` | Missing or excluded from the caller's readable scope |
-| `409` | `memory_id_conflict`, `memory_deleted`, `revision_conflict` | Initial payload mismatch, tombstone, or stale or duplicate revision. Capture-only create always uses `memory_id_conflict` for a rejected ID. |
-| `413` | `request_too_large` | Body exceeds 262,144 bytes, including streamed input |
+| `404` | `memory_not_found`, `revision_not_found`, `asset_not_found` | Missing, deleted, not yet readable, or outside the caller's scope |
+| `409` | `memory_id_conflict`, `memory_deleted`, `revision_conflict`, `asset_id_conflict` | Initial payload mismatch, tombstone, stale or duplicate revision, or an asset ID already declared elsewhere. Capture-only create always uses `memory_id_conflict` for a rejected ID. Media `409` codes are listed below. |
+| `413` | `request_too_large` | JSON or empty-body route over 262,144 bytes, including streamed input, or a media upload over 80 MiB |
 | `415` | `unsupported_media_type` | POST requires JSON |
-| `422` | `invalid_request`, `invalid_cursor`, `media_upload_unavailable` | Invalid fields, dates, UUIDs or Unicode, invalid pagination cursor, or a well-formed attachment manifest awaiting SP3 |
+| `422` | `invalid_request`, `invalid_cursor`, `media_limit_exceeded` | Invalid fields, dates, UUIDs or Unicode, invalid pagination cursor, or a manifest over the media policy limits |
 
 Original and revision text fields are bounded to 40,000 characters each. Dictation accepts at most 40 segments and a 40,000-character combined transcript. Unknown input fields fail validation. The request body limit applies across all fields in one request. Each asset manifest accepts at most eight declarations.
 
-## SP3 media extension
+## Media transfer (SP3.2)
 
-SP2.3 validates the typed `assets` manifest and rejects a valid attachment-bearing create with `422 media_upload_unavailable` before persistence. An empty media manifest fails validation. Clients treat that response as a terminal rejection and keep the local copy for explicit recovery. The SP3 extension enables the same `POST /api/v1/memories` DTO with a nonempty manifest. First declaration returns `201` and an identical pending replay returns `200`, with `id`, `captured_at`, `received_at`, `state: "pending"` and `assets` containing only the declared asset IDs and their states. The upload and finalization handlers then bind each asset to the authenticated owner, memory and authorized uploader and store bytes through the SP3.1 service described in the [media contract](media-contract.md). They must call `MediaPolicy.check_manifest` before accepting a manifest. Pending memories stay outside ordinary reads. A ready acknowledgement requires durable promotion and integrity verification. SP3 also owns the recoverable file cleanup work coordinated with the metadata tombstone.
+One flow carries attachments: declare, upload each original as a raw body, finalize. Bytes are never sent as JSON or base64. Storage, lifecycle and limits are in the [media contract](media-contract.md).
+
+**1. Declare.** `POST /api/v1/memories` with a nonempty `assets` manifest. Each declaration carries the client asset UUID, `kind`, `display_filename`, `mime_type`, `size_bytes` and the client-computed lowercase `sha256`. There is no unverified path: the client hashes each file before declaring it. The manifest must pass the policy (size per kind, at most 8 assets, 160 MiB per memory), otherwise `422 media_limit_exceeded`. `initial_review` is not accepted with attachments. While any asset is pending, every caller receives the media receipt below, `201` first and `200` on identical replay. The memory stays out of day lists and item reads until every asset is ready.
+
+```json
+{"id":"…","captured_at":"2026-12-01T09:00:00.000000Z","received_at":"2026-12-01T09:00:01.120000Z","state":"pending",
+ "assets":[{"id":"…","state":"pending","failure":null,"size_bytes":20064,"sha256":"…"}]}
+```
+
+Asset `state` is `pending`, `staging`, `failed` (with `failure`: `size_mismatch`, `digest_mismatch`, `type_mismatch`, `too_large`, `write_failed` or `interrupted`) or `ready`. The receipt contains no filenames, MIME types, storage keys or paths.
+
+**2. Upload.** `PUT /api/v1/memories/{memory_id}/assets/{asset_id}/content`, with `Content-Type` exactly the declared MIME type and the original bytes as the body. `Content-Length` is optional; when present it must equal the declared size. Chunked bodies are accepted. The server counts actual bytes and stops reading one chunk past the declared size whatever the headers claim. The route body limit is 80 MiB instead of the 256 KiB JSON limit, and one upload must finish within 10 minutes. The server streams into private staging, requires the exact declared size and SHA-256 and a matching container signature, renames atomically, commits the ready state, and only then replies:
+
+```json
+{"memory_id":"…","asset_id":"…","state":"ready","size_bytes":20064,"sha256":"…","memory_state":"pending"}
+```
+
+`201` means newly stored, `200` an identical replay of a ready asset. The client compares `size_bytes` and `sha256` with its local file. After a lost reply it repeats the same request: identical bytes return `200` with the same receipt, different bytes `409 asset_conflict`. A rejected upload leaves the asset `failed` and retryable with the correct bytes. A memory becomes ready in the transaction that stores its last asset.
+
+**3. Finalize.** `POST /api/v1/memories/{memory_id}/finalize` with an empty body returns `200` and the media receipt with `state: "ready"` once every asset is verified and durable, otherwise `409 media_incomplete`. It is idempotent. A client may discard a local original only after a valid finalize receipt (or an equivalent ready status) matching its IDs, sizes and digests. `GET /api/v1/memories/{memory_id}/status` returns the same receipt at any time.
+
+**Pending-upload authority.** Declaring a memory with attachments binds its uploads to the declaring principal: a device ID, or the owner session. Only that device may upload, check status and finalize; the owner session may act on any pending memory of the installation. Phone and capture devices do not inherit each other's pending uploads. A capture-only device asking about a memory that is not bound to it gets `404`, the same as for a missing memory, so known UUIDs reveal nothing. A phone, which can read the archive anyway, gets `403 upload_not_authorized`. A revoked or expired credential fails with `401`. After re-enrollment, the replacement device replays the exact original declaration (`200`) to take over the pending uploads; any difference is a `409` conflict. Replaying requires the full manifest including every digest, so the binding cannot be taken over with known UUIDs alone. Binding never weakens integrity, because only bytes matching the declared digest can become ready.
+
+**Reading originals.** `GET` and `HEAD /api/v1/memories/{memory_id}/assets/{asset_id}/content` require the media-read grant (owner session and phone). Capture-only devices get `403 insufficient_scope`, and pending, failed or deleted assets get `404 asset_not_found`. Responses carry the declared `Content-Type`, `Content-Length`, `Accept-Ranges: bytes`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`, `Cross-Origin-Resource-Policy: same-origin` and `Content-Disposition: inline` with an ASCII-safe `filename` and an RFC 5987 `filename*`. One `Range: bytes=start-end`, `bytes=start-` or `bytes=-suffix` returns `206` with `Content-Range`; the end is clamped to the size. A start beyond the size, an inverted, empty, malformed or multiple range returns `416` with `Content-Range: bytes */size`. Other range units are ignored and return the full original. `HEAD` returns the same status and headers without a body. Browser sessions must send `X-CSRF-Token` on these reads as on every other, so a plain `<img>`, `<audio>` or `<video>` URL cannot authenticate; SP5 fetches through script.
+
+| Status | Media `detail` | Meaning |
+| --- | --- | --- |
+| `403` | `upload_not_authorized` | A reader device is not the bound uploader |
+| `404` | `asset_not_found` | Missing, deleted, not bound to a capture-only caller, or not yet readable |
+| `408` | `upload_timeout` | The upload did not finish within its deadline; the asset becomes `failed: interrupted` |
+| `409` | `upload_in_progress`, `upload_superseded`, `asset_conflict`, `media_incomplete` | Another attempt is active; this attempt was taken over; different bytes for a ready asset; finalize before all assets are ready |
+| `413` | `media_too_large`, `request_too_large` | Declared size above the kind limit; body above the route limit |
+| `415` | `unsupported_media_type`, `type_mismatch` | Missing or different `Content-Type`; signature does not match the declared type |
+| `422` | `size_mismatch`, `digest_mismatch` | Bytes differ from the manifest |
+| `500` | `original_unavailable` | A ready original is missing or damaged on the server |
+| `503` | `write_failed` | Local write, flush, rename or source stream failure |
+| `507` | `quota_exceeded`, `insufficient_storage` | Total or staging quota, or free-space reserve |
+
+Owner deletion during an upload records the tombstone, removes staged and final files, and makes the in-flight upload end with `404 asset_not_found` without resurrecting anything.
 
 ## Retired capture bridge
 

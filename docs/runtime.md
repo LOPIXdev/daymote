@@ -32,7 +32,21 @@ npm.cmd --prefix web ci
 - From the repository root, start the configured API with `.\.venv\Scripts\python.exe -m backend.run`. Start Vite with `npm.cmd --prefix web run dev`. For the production build use `npm.cmd --prefix web run build`, followed by `npm.cmd --prefix web run preview`.
 - The explicit `backend.run --lan-debug <private-IPv4> --lan-provision <phone|capture>` mode listens on port `18470`, issues one disposable token and uses temporary SQLite. Only debug Android manifests allow cleartext. Release Android provisioning requires HTTPS. Normal API startup binds to loopback.
 
-For an authorized hosted installation, terminate TLS on the dedicated Daymote origin and serve only `web/dist`. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, the media root and backups outside the web root. Back up the database and its media root together; the SQLite-only backup tool does not copy originals until SP3.4. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
+For an authorized hosted installation, terminate TLS on the dedicated Daymote origin and serve only `web/dist`. Keep proxy limits consistent with the API: at most 256 KiB for request bodies in general and 80 MiB for `PUT /api/v1/memories/*/assets/*/content`, with request-body read and upstream timeouts of at least 10 minutes on that path (the API's own upload deadline), and normal short timeouts elsewhere. Stream request and response bodies instead of buffering them, and pass `Range` through unchanged. A Caddy sketch, not deployed or verified:
+
+```text
+@media path_regexp media ^/api/v1/memories/[^/]+/assets/[^/]+/content$
+handle @media {
+    request_body { max_size 80MB }
+    reverse_proxy 127.0.0.1:18470 { flush_interval -1 transport http { read_timeout 11m write_timeout 11m } }
+}
+handle /api/v1/* {
+    request_body { max_size 256KB }
+    reverse_proxy 127.0.0.1:18470
+}
+```
+
+The API process stays single-worker with its own body limits; the proxy limits are defense in depth. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep process credentials, database storage, the media root and backups outside the web root. Back up the database and its media root together; the SQLite-only backup tool does not copy originals until SP3.4. `python -m backend.backup <source> <new-destination>` writes a new SQLite copy and checks its integrity. Hosted restore, public TLS, and release signing remain in the [deferred QA register](DEFERRED_QA_REGISTER.md).
 
 ## Android builds
 

@@ -15,6 +15,7 @@ from backend.auth import API_PREFIX, Settings, login, logout, require_origin, ve
 from backend.media_policy import MediaPolicy, media_root_from_environment
 from backend.media_storage import MediaRoot, MediaStore
 from backend.memory import DEFAULT_JOURNAL_ZONE
+from backend.media_api import router as media_router
 from backend.memory_api import require_empty_body, require_json, router as memories_router
 from backend.memory_storage import MemoryStore
 from backend.storage import Storage
@@ -119,4 +120,5 @@ def device_enrollment(request: Request) -> dict[str, str | None]:
 
 
 api.include_router(memories_router)
+api.include_router(media_router)
 app.include_router(api)

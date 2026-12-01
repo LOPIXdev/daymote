@@ -23,7 +23,7 @@ A pending row is removed only after a `200` or `201` whose body acknowledges tha
 - Capture-only devices (Wear, Shortcut) require a receipt with the same `id` and capture instant, and a parseable `received_at`.
 - Owner browser and phone require the full record to match `id`, capture instant, `capture_method`, `source`, `original_text`, the joined `original_transcript`, `transcript_segments` and `original_note`, with `state: "ready"` and a version of at least 1 when an initial review was sent. A replay after a later edit is accepted, because the fingerprint check on the server already proved that the initial review matched.
 
-Implementations: `createMemory` in `web/src/records.ts`, `CaptureApi.create` and `MemoryRecord.acknowledges` in Kotlin. A redirect, unparseable body, mismatched record or timeout leaves the row pending.
+Implementations: `createMemory` in `web/src/records.ts`, `CaptureApi.create` and `MemoryRecord.acknowledges` in Kotlin. A redirect, unparseable body, mismatched record or timeout leaves the row pending. These rules cover text and dictation. Attachment-bearing declarations return the pending media receipt and are acknowledged only by a matching finalize receipt ([API](api.md#media-transfer-sp32)); SP3.3 adds that to the client queues.
 
 ## Retry, pause and terminal states
 
@@ -34,7 +34,7 @@ Implementations: `createMemory` in `web/src/records.ts`, `CaptureApi.create` and
 | `401`, `403`, or an enrollment probe for another owner or role | Session expires, rows stay, sign-in required | `AUTH`, the whole scope pauses until the user retries after fixing the connection |
 | `409 memory_deleted` | Blocked: "This entry was deleted on the server." | `DELETED`, terminal |
 | `409 memory_id_conflict` | Blocked: "The server already has a different entry with this ID." | `CONFLICT`, terminal |
-| `400`, `413`, `415`, `422` (including `media_upload_unavailable`) | Blocked: "The service rejected this entry." | `REJECTED`, terminal |
+| `400`, `413`, `415`, `422` (including `media_limit_exceeded`) | Blocked: "The service rejected this entry." | `REJECTED`, terminal |
 
 Terminal rows stay visible with copy actions until the user explicitly discards them. Manual retry on Android still replaces delayed work (SF.3).
 

@@ -25,11 +25,12 @@ class Permission(Enum):
     READ = "read"
     EDIT = "edit"
     DELETE = "delete"
+    READ_MEDIA = "read_media"
 
 
 DEVICE_PERMISSIONS = {
     "capture": frozenset({Permission.CREATE}),
-    "phone": frozenset({Permission.CREATE, Permission.READ, Permission.EDIT}),
+    "phone": frozenset({Permission.CREATE, Permission.READ, Permission.EDIT, Permission.READ_MEDIA}),
 }
 
 
@@ -38,6 +39,7 @@ class Principal:
     owner_id: str
     permissions: frozenset[Permission]
     device_role: str | None = None
+    device_id: str | None = None  # None for the owner browser session
 
 
 def device_digest(token: str) -> bytes:
@@ -133,7 +135,7 @@ def require_session(request: Request) -> tuple[str, bytes]:
     owner_id = request.app.state.storage.session_owner(digest, int(time()))
     if owner_id is None:
         raise unauthorized()
-    if request.method != "GET":
+    if request.method not in ("GET", "HEAD"):
         require_origin(request)
     csrf = request.headers.getlist("x-csrf-token")
     if len(csrf) != 1 or not secret_matches(csrf[0], csrf_token(token)):
@@ -152,7 +154,7 @@ def device_principal(request: Request, authorization: list[str]) -> Principal:
     device = request.app.state.storage.active_device(owner_id, device_id, int(time()))
     if device is None or device["role"] != role or not hmac.compare_digest(device["token_hash"], device_digest(token)):
         raise unauthorized()
-    return Principal(owner_id, DEVICE_PERMISSIONS[role], role)
+    return Principal(owner_id, DEVICE_PERMISSIONS[role], role, device_id)
 
 
 def verify_device(request: Request) -> dict[str, str | None]:

@@ -6,10 +6,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from backend.legacy_storage import migrate_legacy_captures
-from backend.memory_schema import TABLES as MEMORY_TABLES, create_media_schema, create_memory_schema
+from backend.memory_schema import TABLES as MEMORY_TABLES, create_media_schema, create_memory_schema, create_uploader_schema
 
-SCHEMA_VERSION = 6
-CORE_TABLES = MEMORY_TABLES | {"owner", "sessions", "devices", "asset_uploads"}
+SCHEMA_VERSION = 7
+CORE_TABLES = MEMORY_TABLES | {"owner", "sessions", "devices", "asset_uploads", "media_uploaders"}
 V5_TABLES = MEMORY_TABLES | {"owner", "sessions", "devices"}
 
 BRIDGE_COLUMNS = {
@@ -44,7 +44,7 @@ class Storage:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 1 and not migrate_sp1:
                 raise RuntimeError("Explicit migrate-sp1 is required for isolated Daymote SP1 databases.")
-            if version not in (0, 1, 2, 3, 4, 5, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION):
                 raise RuntimeError("Unsupported Daymote database schema version.")
             # A schema version alone cannot establish provenance. Require an explicit
             # migration and accept only the expected baseline table/column layout.
@@ -57,6 +57,14 @@ class Storage:
                     raise RuntimeError("Incomplete Daymote database schema.")
                 self._owner_id(db)
                 return
+            if version == 6:
+                # SP3.2 adds pending-upload authority.
+                if not V5_TABLES | {"asset_uploads"} <= tables or "media_uploaders" in tables:
+                    raise RuntimeError("Incomplete Daymote database schema.")
+                self._owner_id(db)
+                create_uploader_schema(db)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                return
             if version in (4, 5):
                 # SP2.4 retires the capture bridge sidecar. SP3.1 adds attachment upload tracking.
                 required = V5_TABLES | ({"legacy_capture_replays"} if version == 4 else set())
@@ -68,6 +76,7 @@ class Storage:
                 if version == 4:
                     db.execute("DROP TABLE legacy_capture_replays")
                 create_media_schema(db)
+                create_uploader_schema(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
             if version in (2, 3):
@@ -84,6 +93,7 @@ class Storage:
                     create_memory_schema(db)
                 migrate_legacy_captures(db)
                 create_media_schema(db)
+                create_uploader_schema(db)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
             if version == 1:
@@ -156,6 +166,7 @@ class Storage:
             create_memory_schema(db)
             migrate_legacy_captures(db)
             create_media_schema(db)
+            create_uploader_schema(db)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
