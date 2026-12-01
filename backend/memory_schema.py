@@ -1,4 +1,4 @@
-"""Schema version 3 adds the memory domain alongside the capture bridge."""
+"""Canonical memory tables, introduced in schema version 3."""
 
 import sqlite3
 

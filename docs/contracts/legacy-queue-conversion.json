@@ -1,0 +1,31 @@
+{
+  "description": "Synthetic SP2.4 fixture. Each legacy pending capture row converts to exactly one canonical Memory API create payload. Rows marked invalid are quarantined locally and never transmitted.",
+  "valid": [
+    {
+      "name": "web text",
+      "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e01", "raw_text": "  Web pending thought\n", "text": "  Web pending thought\n", "captured_at": "2026-11-29T08:15:30.125Z", "source": "web", "input_type": "text"},
+      "canonical": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e01", "capture_method": "text", "source": "web", "captured_at": "2026-11-29T08:15:30.125Z", "original_text": "  Web pending thought\n"}
+    },
+    {
+      "name": "android dictation with reviewed display text",
+      "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e02", "raw_text": "First round transcript", "captured_at": "2026-11-29T08:20:00.000001Z", "source": "android", "input_type": "voice", "text": "Reviewed display 💡"},
+      "canonical": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e02", "capture_method": "dictation", "source": "android", "captured_at": "2026-11-29T08:20:00.000001Z", "original_transcript": "First round transcript", "initial_review": {"text": "Reviewed display 💡"}}
+    },
+    {
+      "name": "wear text without display text",
+      "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e03", "raw_text": "Wear typed İ\r\n", "captured_at": "2026-11-29T08:30:00Z", "source": "wear", "input_type": "text"},
+      "canonical": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e03", "capture_method": "text", "source": "wear", "captured_at": "2026-11-29T08:30:00Z", "original_text": "Wear typed İ\r\n"}
+    },
+    {
+      "name": "wear dictation with unchanged display text",
+      "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e04", "raw_text": "Wear spoken", "captured_at": "2026-11-29T08:31:00.500Z", "source": "wear", "input_type": "voice", "text": "Wear spoken"},
+      "canonical": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e04", "capture_method": "dictation", "source": "wear", "captured_at": "2026-11-29T08:31:00.500Z", "original_transcript": "Wear spoken"}
+    }
+  ],
+  "invalid": [
+    {"name": "missing original", "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e05", "captured_at": "2026-11-29T08:40:00Z", "source": "web", "input_type": "text"}},
+    {"name": "unknown input type", "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e06", "raw_text": "Photo", "captured_at": "2026-11-29T08:41:00Z", "source": "web", "input_type": "photo"}},
+    {"name": "unexpected field", "legacy": {"id": "5f0a8c43-2d4f-4b0e-9a51-0f6f1c2d3e07", "raw_text": "Extra", "captured_at": "2026-11-29T08:42:00Z", "source": "web", "input_type": "text", "owner_id": "foreign"}},
+    {"name": "invalid identifier", "legacy": {"id": "not-a-uuid", "raw_text": "Bad ID", "captured_at": "2026-11-29T08:43:00Z", "source": "web", "input_type": "text"}}
+  ]
+}

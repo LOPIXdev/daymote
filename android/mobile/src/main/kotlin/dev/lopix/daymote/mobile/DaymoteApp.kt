@@ -228,7 +228,7 @@ internal fun PendingDrops(workspace: MobileWorkspace, copy: (String) -> Unit) {
     if (workspace.pending.isEmpty()) return
     var discard by remember { mutableStateOf<QueuedCapture?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionTitle("Pending drops")
+        SectionTitle("Pending entries")
         if (workspace.pending.any { !it.terminal }) {
             OutlinedButton(onClick = workspace::retryPending, enabled = !workspace.busy) { Text("Retry sync") }
         }
@@ -236,12 +236,12 @@ internal fun PendingDrops(workspace: MobileWorkspace, copy: (String) -> Unit) {
             DropPanel {
                 StatusText(if (pending.error == null) "Pending" else "Sync error", pending.error != null)
                 Text(displayTime(pending.payload.capturedAt), style = MaterialTheme.typography.labelMedium)
-                Text(pending.payload.text ?: pending.payload.rawText)
+                Text(pending.payload.displayText)
                 pending.error?.let { Text(it) }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { copy(pending.payload.text ?: pending.payload.rawText) }) { Text("Copy pending text") }
-                    if (pending.payload.text != null && pending.payload.text != pending.payload.rawText) {
-                        TextButton(onClick = { copy(pending.payload.rawText) }) { Text("Copy original") }
+                    TextButton(onClick = { copy(pending.payload.displayText) }) { Text("Copy pending text") }
+                    if (pending.payload.displayText != pending.payload.original) {
+                        TextButton(onClick = { copy(pending.payload.original) }) { Text("Copy original") }
                     }
                     TextButton(onClick = { discard = pending }, enabled = !workspace.busy) { Text("Discard pending copy") }
                 }
@@ -249,7 +249,7 @@ internal fun PendingDrops(workspace: MobileWorkspace, copy: (String) -> Unit) {
         }
     }
     discard?.let { item ->
-        ConfirmAction("Discard this pending copy?", "If the server received it, the drop may still appear in the inbox.", "Discard copy",
+        ConfirmAction("Discard this pending copy?", "If the server received it, the entry may still appear in the journal.", "Discard copy",
             onDismiss = { discard = null }, onConfirm = { discard = null; workspace.discardPending(item.payload.id) })
     }
 }

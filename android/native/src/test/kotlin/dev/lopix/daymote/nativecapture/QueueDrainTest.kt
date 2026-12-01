@@ -1,10 +1,9 @@
 package dev.lopix.daymote.nativecapture
 
 import dev.lopix.daymote.core.CaptureApiException
-import dev.lopix.daymote.core.CaptureCreate
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.CaptureSource
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.MemoryCreate
 import java.time.Instant
 import java.util.UUID
 import okhttp3.mockwebserver.MockResponse
@@ -22,7 +21,7 @@ class QueueDrainTest {
     private val token = "dm1.$ownerId.capture.${"b".repeat(32)}.${"x".repeat(43)}"
     private val timestamp = Instant.parse("2026-11-29T12:10:30.123456Z")
     private val capture = CaptureDraft(UUID.randomUUID(), timestamp)
-        .payload(CaptureSource.WEAR, InputType.VOICE, "Original", "Reviewed")
+        .dictation(CaptureSource.WEAR, listOf("Original", "second segment"), "Reviewed")
 
     @Test
     fun `lost response retries the exact create and accepts the private receipt once`() {
@@ -35,7 +34,9 @@ class QueueDrainTest {
             assertEquals(QueuedCapture(capture, QueueFailure.NETWORK), queue.snapshot(OWNER).pending.single())
             assertNull(queue.snapshot(OWNER).lastSynced)
             assertEquals("/api/v1/auth/device", server.takeRequest().path)
-            val first = server.takeRequest().body.readUtf8()
+            val firstRequest = server.takeRequest()
+            assertEquals("/api/v1/memories", firstRequest.path)
+            val first = firstRequest.body.readUtf8()
 
             server.enqueue(enrollment(ownerId))
             server.enqueue(MockResponse().setResponseCode(200).setBody(record(capture.id)))
@@ -72,8 +73,8 @@ class QueueDrainTest {
         val queue = MemoryQueue(listOf(capture, conflict, invalid, valid))
         assertFalse(drainQueue(queue, OWNER, { true }, {}) {
             when (it.id) {
-                capture.id -> throw CaptureApiException(409, "capture_deleted")
-                conflict.id -> throw CaptureApiException(409, "capture_id_conflict")
+                capture.id -> throw CaptureApiException(409, "memory_deleted")
+                conflict.id -> throw CaptureApiException(409, "memory_id_conflict")
                 invalid.id -> throw CaptureApiException(422, "invalid_request")
             }
         })
@@ -142,11 +143,11 @@ class QueueDrainTest {
 
     private fun record(id: UUID) = """{"id":"$id","captured_at":"$timestamp","received_at":"$timestamp"}"""
 
-    private class MemoryQueue(captures: List<CaptureCreate>) : QueueStore {
+    private class MemoryQueue(captures: List<MemoryCreate>) : QueueStore {
         private val rows = captures.associateTo(linkedMapOf()) { it.id to QueuedCapture(it) }
         private var acknowledged: UUID? = null
         override fun snapshot(scope: String) = QueueSnapshot(rows.values.toList(), acknowledged)
-        override fun enqueue(scope: String, capture: CaptureCreate) { rows[capture.id] = QueuedCapture(capture) }
+        override fun enqueue(scope: String, capture: MemoryCreate) { rows[capture.id] = QueuedCapture(capture) }
         override fun acknowledge(scope: String, id: UUID) { rows.remove(id); acknowledged = id }
         override fun fail(scope: String, id: UUID, failure: QueueFailure) {
             rows[id] = checkNotNull(rows[id]).copy(failure = failure)

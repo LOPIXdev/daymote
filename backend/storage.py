@@ -8,7 +8,8 @@ from uuid import uuid4
 from backend.legacy_storage import migrate_legacy_captures
 from backend.memory_schema import TABLES as MEMORY_TABLES, create_memory_schema
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+CORE_TABLES = MEMORY_TABLES | {"owner", "sessions", "devices"}
 
 BRIDGE_COLUMNS = {
     "owner": ("singleton", "id", "session_key_id"),
@@ -42,18 +43,28 @@ class Storage:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 1 and not migrate_sp1:
                 raise RuntimeError("Explicit migrate-sp1 is required for isolated Daymote SP1 databases.")
-            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
                 raise RuntimeError("Unsupported Daymote database schema version.")
             # A schema version alone cannot establish provenance. Require an explicit
             # migration and accept only the expected baseline table/column layout.
             objects = {(row["type"], row["name"]) for row in db.execute(
                 "SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
             )}
+            tables = {name for kind, name in objects if kind == "table"}
             if version == SCHEMA_VERSION:
-                tables = {name for kind, name in objects if kind == "table"}
-                if not (MEMORY_TABLES | {"owner", "sessions", "devices", "legacy_capture_replays"}) <= tables:
+                if not CORE_TABLES <= tables:
                     raise RuntimeError("Incomplete Daymote database schema.")
                 self._owner_id(db)
+                return
+            if version == 4:
+                # SP2.4 retires the capture bridge and its replay fingerprint sidecar.
+                if not CORE_TABLES | {"legacy_capture_replays"} <= tables:
+                    raise RuntimeError("Incomplete Daymote database schema.")
+                self._owner_id(db)
+                if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise RuntimeError("Invalid ownership references in Daymote database.")
+                db.execute("DROP TABLE legacy_capture_replays")
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 return
             if version in (2, 3):
                 expected_objects = {("table", table) for table in BRIDGE_COLUMNS} | {("index", "captures_by_owner")}

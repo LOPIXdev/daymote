@@ -4,11 +4,12 @@ import { Icon, Mark } from './Icon'
 import { SignIn } from './SignIn'
 import { Workspace } from './Workspace'
 import { forgetSession, openSession, readSession, watchSession } from './session'
-import type { Draft } from './captures'
+import type { Draft } from './memories'
 
-export type View = 'Capture' | 'Inbox'
-export type Scratch = { owner?: string, draft?: Draft, text: string, edits: Map<string, string> }
-const clean = (): Scratch => ({ text: '', edits: new Map() })
+export type View = 'Capture' | 'Timeline'
+export type RevisionAttempt = { id: string, text: string, version: number }
+export type Scratch = { owner?: string, draft?: Draft, text: string, edits: Map<string, string>, revisions: Map<string, RevisionAttempt> }
+const clean = (): Scratch => ({ text: '', edits: new Map(), revisions: new Map() })
 
 export function App() {
   const [view, setView] = useState<View>('Capture')
@@ -68,7 +69,7 @@ export function App() {
   return <div className="app">
     <header><div className="mast">
       <span className="brand"><Mark />Daymote</span>
-      <nav aria-label="Workspace">{(['Capture', 'Inbox'] as const).map(item =>
+      <nav aria-label="Workspace">{(['Capture', 'Timeline'] as const).map(item =>
         <button key={item} aria-current={item === view ? 'page' : undefined} onClick={() => setView(item)}>
           <Icon name={item === 'Capture' ? 'capture' : 'inbox'} />{item}
         </button>)}</nav>
@@ -77,15 +78,15 @@ export function App() {
     <main>
       <div className="date-line"><span className="date-rule"/>{new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'Europe/Istanbul' }).format(new Date())}
         <span className={'connection ' + (online ? '' : 'offline')} role="status">{online ? 'Online' : 'Offline'}</span></div>
-      <h1>{view === 'Capture' ? 'Capture a thought' : 'Your inbox'}<em>.</em></h1>
+      <h1>{view === 'Capture' ? 'Capture a thought' : 'Your day'}<em>.</em></h1>
       {notice && <p role="alert">{notice}</p>}
       {confirm && <section className="panel confirm" aria-label="Confirm sign out"><h2>Sign out?</h2>
-        <p>Pending drops stay on this device for this Daymote workspace. Unsubmitted typing will be cleared.</p>
+        <p>Pending entries stay on this device for this Daymote workspace. Unsubmitted typing will be cleared.</p>
         <button className="primary" onClick={signOut} disabled={busy}>{busy ? 'Signing out…' : 'Confirm sign out'}</button>
         <button autoFocus disabled={busy} onClick={() => setConfirm(false)}>Stay signed in</button></section>}
-      {!session ? <SignIn onLogin={connect}/> : <Workspace key={session.generation} session={session} scratch={scratch.current} online={online} view={view} expire={expire} goInbox={() => setView('Inbox')}/>}
+      {!session ? <SignIn onLogin={connect}/> : <Workspace key={session.generation} session={session} scratch={scratch.current} online={online} view={view} expire={expire} goTimeline={() => setView('Timeline')}/>}
       <details className="help"><summary>Installation &amp; offline capture</summary><p>Open Daymote online once on HTTPS or localhost. Use your browser’s install option when offered. On iPhone, open Safari’s Share menu, choose Add to Home Screen, enable Open as Web App if shown, then tap Add.</p>
-        <p>In a signed-in tab, Save drop keeps a copy on this device until the server confirms it. Return to Daymote or select Retry sync when connected. A new tab or expired session needs an online sign-in to the same workspace. Clearing site data removes pending drops.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
+        <p>In a signed-in tab, Save entry keeps a copy on this device until the server confirms it. Return to Daymote or select Retry sync when connected. A new tab or expired session needs an online sign-in to the same workspace. Clearing site data removes pending entries.</p>{shellMessage && <p role="status">{shellMessage}</p>}</details>
     </main>
     <footer><span className="footer-mark">Daymote</span><span>Private thought capture</span></footer>
   </div>

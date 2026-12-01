@@ -25,7 +25,7 @@ export function SignIn({ onLogin }: { onLogin: (session: Login) => void }) {
     <div className="login-form">
       <span className="icon-tile"><Icon name="lock" /></span>
       <h2>Sign in to your workspace</h2>
-      <p>Use your owner credential to capture thoughts and open your private inbox.</p>
+      <p>Use your owner credential to capture thoughts and open your private journal.</p>
       <form onSubmit={submit}>
         <label htmlFor="credential">Owner credential</label>
         <input id="credential" type="password" autoComplete="current-password" value={secret} required onChange={e => setSecret(e.target.value)} />

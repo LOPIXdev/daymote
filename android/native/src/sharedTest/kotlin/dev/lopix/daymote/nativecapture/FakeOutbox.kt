@@ -1,6 +1,6 @@
 package dev.lopix.daymote.nativecapture
 
-import dev.lopix.daymote.core.CaptureCreate
+import dev.lopix.daymote.core.MemoryCreate
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -11,7 +11,7 @@ class FakeOutbox : Outbox {
 
     override fun observe(connection: DeviceConnection) = scopes.getOrPut(connection.scope) { MutableStateFlow(QueueSnapshot()) }
 
-    override suspend fun enqueue(connection: DeviceConnection, capture: CaptureCreate) {
+    override suspend fun enqueue(connection: DeviceConnection, capture: MemoryCreate) {
         enqueueError?.let { throw it }
         observe(connection).update { it.copy(pending = it.pending + QueuedCapture(capture)) }
     }

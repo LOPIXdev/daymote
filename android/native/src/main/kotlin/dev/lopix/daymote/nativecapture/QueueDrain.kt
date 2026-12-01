@@ -1,7 +1,7 @@
 package dev.lopix.daymote.nativecapture
 
 import dev.lopix.daymote.core.CaptureApiException
-import dev.lopix.daymote.core.CaptureCreate
+import dev.lopix.daymote.core.MemoryCreate
 import java.io.IOException
 import java.net.ProtocolException
 
@@ -11,7 +11,7 @@ internal fun drainQueue(
     scope: String,
     stillActive: () -> Boolean,
     verify: () -> Unit,
-    create: (CaptureCreate) -> Unit,
+    create: (MemoryCreate) -> Unit,
 ): Boolean {
     val pending = queue.snapshot(scope).pending
     if (pending.any { it.failure == QueueFailure.AUTH }) return false
@@ -42,7 +42,7 @@ internal fun drainQueue(
 private fun classify(error: IOException): QueueFailure = when (error) {
     is CaptureApiException -> when (error.status) {
         401, 403 -> QueueFailure.AUTH
-        409 -> if (error.detail == "capture_deleted") QueueFailure.DELETED else QueueFailure.CONFLICT
+        409 -> if (error.detail == "memory_deleted") QueueFailure.DELETED else QueueFailure.CONFLICT
         408, 425, 429, in 500..599 -> QueueFailure.SERVER
         else -> QueueFailure.REJECTED
     }

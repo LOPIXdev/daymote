@@ -8,8 +8,8 @@ import androidx.lifecycle.viewModelScope
 import dev.lopix.daymote.core.CaptureApi
 import dev.lopix.daymote.core.CaptureApiException
 import dev.lopix.daymote.core.CaptureDraft
-import dev.lopix.daymote.core.CaptureRecord
 import dev.lopix.daymote.core.DeviceRole
+import dev.lopix.daymote.core.MemoryRecord
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.Outbox
@@ -20,6 +20,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ProtocolException
 import java.net.SocketException
+import java.time.LocalDate
 import java.util.UUID
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
@@ -56,14 +57,19 @@ internal data class VoiceAttempt(
 
 internal data class InboxEdit(val id: UUID, val text: String)
 
+/** Reuses a revision ID only for an identical retry, so a lost reply can be confirmed by reading it back. */
+private data class RevisionAttempt(val memoryId: UUID, val revisionId: UUID, val text: String, val version: Long)
+
 internal class MobileWorkspace(
     private val store: ConnectionStore,
     private val outbox: Outbox,
     private val allowDebugHttp: Boolean = BuildConfig.DEBUG,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val beginDraft: () -> CaptureDraft = { CaptureDraft.begin() },
+    private val today: () -> LocalDate = ::journalToday,
 ) : ViewModel() {
     private var connection: DeviceConnection? = null
+    private var revisionAttempt: RevisionAttempt? = null
     private var queueObserver: Job? = null
     private var inboxRefresh: Job? = null
     private var client: CaptureApi? = null
@@ -89,7 +95,8 @@ internal class MobileWorkspace(
         private set
     var captureStatus by mutableStateOf<String?>(null)
         private set
-    var records by mutableStateOf<List<CaptureRecord>?>(null)
+    /** Today's journal day from the server, in ascending capture order. */
+    var records by mutableStateOf<List<MemoryRecord>?>(null)
         private set
     var inboxError by mutableStateOf<String?>(null)
         private set
@@ -121,7 +128,7 @@ internal class MobileWorkspace(
 
     fun beginVoice(engine: SpeechEngine, language: SpeechLanguage): VoiceAttempt? {
         if (busy || voice != null || !editor.canSpeak) return null
-        if (editor.original == null) editor = CaptureEditor()
+        if (editor.segments.isEmpty()) editor = CaptureEditor()
         val draft = editor.draft ?: beginDraft()
         return VoiceAttempt(++voiceRound, draft, engine, language).also {
             voice = it
@@ -149,13 +156,13 @@ internal class MobileWorkspace(
             offerSystemSpeech = attempt.engine == SpeechEngine.ON_DEVICE
             return
         }
-        if (editor.original == null) {
-            editor = CaptureEditor(attempt.draft, text, text)
+        if (editor.segments.isEmpty()) {
+            editor = CaptureEditor(attempt.draft, text, listOf(text))
         } else {
             val previous = editor.text
             val needsSpace = previous.isNotEmpty() && !previous.last().isWhitespace() && !text.first().isWhitespace()
             val separator = if (needsSpace) " " else ""
-            editor = editor.copy(text = previous + separator + text)
+            editor = editor.copy(text = previous + separator + text, segments = editor.segments + text)
         }
     }
 
@@ -234,6 +241,7 @@ internal class MobileWorkspace(
         client = owner?.client()
         url = owner?.url
         edit = null
+        revisionAttempt = null
         records = null
         inboxError = null
         captureStatus = null
@@ -265,12 +273,13 @@ internal class MobileWorkspace(
             busy = true
             try {
                 runInboxRequest { api ->
+                    val day = today()
                     records = try {
-                        withContext(io) { api.list() }
+                        withContext(io) { api.listDay(day) }
                     } catch (error: IOException) {
                         if (!error.isInterruptedInboxRead()) throw error
                         delay(300L)
-                        withContext(io) { api.list() }
+                        withContext(io) { api.listDay(day) }
                     }
                 }
             } finally {
@@ -284,8 +293,8 @@ internal class MobileWorkspace(
         inboxRefresh = null
     }
 
-    fun startEdit(record: CaptureRecord) {
-        if (edit?.id != record.id) edit = InboxEdit(record.id, record.text)
+    fun startEdit(record: MemoryRecord) {
+        if (edit?.id != record.id) edit = InboxEdit(record.id, record.displayText)
         inboxError = null
     }
 
@@ -298,14 +307,15 @@ internal class MobileWorkspace(
         inboxError = null
     }
 
-    fun saveEdit(record: CaptureRecord) = inboxRequest { api ->
+    fun saveEdit(record: MemoryRecord) = inboxRequest { api ->
         val text = edit?.takeIf { it.id == record.id }?.text?.takeIf(::validText) ?: return@inboxRequest
-        val updated = withContext(io) { api.edit(record.id, text) }
-        if (updated.copy(text = record.text) != record || updated.text != text) {
-            throw ProtocolException("Unexpected edit response.")
-        }
+        val attempt = revisionAttempt?.takeIf { it.memoryId == record.id && it.text == text && it.version == record.version }
+            ?: RevisionAttempt(record.id, UUID.randomUUID(), text, record.version)
+        revisionAttempt = attempt
+        val updated = withContext(io) { api.revise(record, attempt.revisionId, text) }
         records = records?.map { if (it.id == record.id) updated else it }
         edit = null
+        revisionAttempt = null
     }
 
     fun clearInboxError() { inboxError = null }
@@ -341,9 +351,12 @@ internal class MobileWorkspace(
                     if (error.status == 401) "Access denied. Update the phone device token in Connection."
                     else "Access denied. This operation requires phone access."
                 }
-                404 -> "This drop is no longer in the inbox. Refresh to update the list."
-                409 -> if (error.detail == "capture_deleted") "This drop was deleted on the server."
-                    else "The server already has a different drop with this ID."
+                404 -> "This entry is no longer in the journal. Refresh to update the list."
+                409 -> when (error.detail) {
+                    "revision_conflict" -> "This entry changed elsewhere. Refresh to load the latest version."
+                    "memory_deleted" -> "This entry was deleted on the server."
+                    else -> "The server already has a different entry with this ID."
+                }
                 413, 422 -> "The server rejected this text or capture data."
                 else -> "The server could not complete the request. Try again."
             }

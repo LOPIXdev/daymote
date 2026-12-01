@@ -5,14 +5,19 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 
 from backend.auth import issue_device
+from backend.legacy_storage import legacy_memory
 from backend.main import app
-from backend.memory import MemoryCreate
+from backend.memory import InitialReview, MemoryCreate
 from backend.storage import Storage
+from backend.time_values import utc_stamp
+
+CONVERSION_FIXTURE = Path(__file__).resolve().parents[2] / "docs" / "contracts" / "legacy-queue-conversion.json"
 
 API = "/api/v1/memories"
 DAY = {"day": "2026-11-29"}
@@ -38,7 +43,7 @@ class MemoryApiTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {
             "DAYMOTE_DB_PATH": str(self.storage.path), "DAYMOTE_OWNER_SECRET": self.owner_secret,
             "DAYMOTE_WEB_ORIGIN": ORIGIN, "DAYMOTE_SECURE_COOKIE": "false",
-            "DAYMOTE_ENABLE_CAPTURE_BRIDGE": "false", "DAYMOTE_JOURNAL_ZONE": "Europe/Istanbul",
+            "DAYMOTE_JOURNAL_ZONE": "Europe/Istanbul",
         }))
 
     def device(self, role="phone", storage=None):
@@ -278,30 +283,36 @@ class MemoryApiTest(unittest.TestCase):
             self.assertEqual(app.state.memories.create_memory(self.storage.owner_id(), MemoryCreate.model_validate(item)),
                              ("memory_deleted", None))
 
-    def test_bridge_is_off_by_default_and_reflects_canonical_changes_when_enabled(self):
+    def test_converted_legacy_queue_rows_replay_bridge_receipts_and_flag_import_conflicts(self):
+        fixture = json.loads(CONVERSION_FIXTURE.read_text(encoding="utf-8"))
         with TestClient(app) as client:
-            phone = self.device()
-            self.expect(client.get("/api/v1/captures", headers=phone), 404, "capture_bridge_disabled")
-        with patch.dict(os.environ, {"DAYMOTE_ENABLE_CAPTURE_BRIDGE": "true"}), TestClient(app) as client:
-            timestamp = "2026-11-29T00:10:00+03:00"
-            old = {"id": str(uuid4()), "raw_text": ORIGINAL, "text": "Legacy review", "captured_at": timestamp,
-                   "source": "android", "input_type": "text"}
-            path = f"{API}/{old['id']}"
-            self.expect(client.post("/api/v1/captures", headers=phone, json=old), 201)
-            current = self.expect(client.get(path, headers=phone), 200)
-            self.assertEqual((current["original_text"], current["current_revision"]["text"]), (ORIGINAL, "Legacy review"))
-            self.expect(client.post(path + "/revisions", headers=phone, json={
-                "id": str(uuid4()), "expected_version": 1, "text": "Canonical edit",
-            }), 201)
-            legacy = self.expect(client.post("/api/v1/captures", headers=phone, json=old), 200)
-            self.assertEqual((legacy["received_at"], legacy["text"]), (current["received_at"], "Canonical edit"))
-            self.expect(client.delete(path, headers=self.login(client)), 204)
-            self.expect(client.post("/api/v1/captures", headers=phone, json=old), 409, "capture_deleted")
-
-    def test_bridge_cannot_be_enabled_in_https_mode(self):
-        with patch.dict(os.environ, {
-            "DAYMOTE_ENABLE_CAPTURE_BRIDGE": "true", "DAYMOTE_SECURE_COOKIE": "true",
-            "DAYMOTE_WEB_ORIGIN": "https://daymote.example.invalid",
-        }):
-            with self.assertRaisesRegex(RuntimeError, "loopback HTTP"), TestClient(app):
-                self.fail("Bridge should fail closed")
+            phone, capture = self.device(), self.device("capture")
+            owner_id = self.storage.owner_id()
+            store = app.state.memories
+            for case in fixture["valid"]:
+                with self.subTest(case=case["name"]):
+                    legacy = case["legacy"]
+                    fields = {**legacy, "captured_at": utc_stamp(datetime.fromisoformat(legacy["captured_at"]))}
+                    review = legacy.get("text")
+                    review = InitialReview(text=review) if review is not None and review != legacy["raw_text"] else None
+                    # SP2.3 bridge creates used exactly this canonical fingerprint before an acknowledgement was lost.
+                    result, first = store.create_memory(owner_id, legacy_memory(fields), review=review)
+                    self.assertEqual(result, "created")
+                    replay = self.expect(client.post(API, headers=phone, json=case["canonical"]), 200)
+                    self.assertEqual((replay["id"], replay["received_at"], replay["version"]),
+                                     (first["id"], first["received_at"], first["version"]))
+                    self.assertEqual(replay["original_text"], case["canonical"].get("original_text"))
+                    self.assertEqual(replay["original_transcript"], case["canonical"].get("original_transcript"))
+                    receipt = self.expect(client.post(API, headers=capture, json=case["canonical"]), 200)
+                    self.assertEqual(receipt, {key: replay[key] for key in RECEIPT_KEYS})
+            # A pre-SP2.3 import fingerprints only reconstructable originals. A reviewed queue row conflicts
+            # and stays with the client for explicit recovery instead of being acknowledged.
+            reviewed = next(case for case in fixture["valid"] if "initial_review" in case["canonical"])
+            imported = {**reviewed["canonical"], "id": str(uuid4())}
+            store.create_memory(owner_id, MemoryCreate.model_validate({
+                key: value for key, value in imported.items() if key != "initial_review"
+            }))
+            self.expect(client.post(API, headers=phone, json=imported), 409, "memory_id_conflict")
+            self.expect(client.post(API, headers=capture, json=imported), 409, "memory_id_conflict")
+            for case in fixture["invalid"]:
+                self.expect(client.post(API, headers=phone, json=case["legacy"]), 422, "invalid_request")

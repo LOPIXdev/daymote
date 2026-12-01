@@ -14,7 +14,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.wear.input.RemoteInputIntentHelper
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.nativecapture.NativeRuntime
 import kotlinx.coroutines.launch
 
@@ -26,21 +26,21 @@ class MainActivity : ComponentActivity() {
 
     private val speech = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         when (result.resultCode) {
-            Activity.RESULT_OK -> workspace.receiveInput(InputType.VOICE, result.data
+            Activity.RESULT_OK -> workspace.receiveInput(CaptureMethod.DICTATION, result.data
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull { it.isNotBlank() })
-            Activity.RESULT_CANCELED -> workspace.endInput(InputType.VOICE, "Speech canceled.")
-            RecognizerIntent.RESULT_NO_MATCH -> workspace.endInput(InputType.VOICE, "No speech recognized. Try again or type.", true)
-            RecognizerIntent.RESULT_NETWORK_ERROR -> workspace.endInput(InputType.VOICE, "Speech needs a connection. You can type instead.", true)
-            else -> workspace.endInput(InputType.VOICE, "Speech unavailable. Try again or type.", true)
+            Activity.RESULT_CANCELED -> workspace.endInput(CaptureMethod.DICTATION, "Speech canceled.")
+            RecognizerIntent.RESULT_NO_MATCH -> workspace.endInput(CaptureMethod.DICTATION, "No speech recognized. Try again or type.", true)
+            RecognizerIntent.RESULT_NETWORK_ERROR -> workspace.endInput(CaptureMethod.DICTATION, "Speech needs a connection. You can type instead.", true)
+            else -> workspace.endInput(CaptureMethod.DICTATION, "Speech unavailable. Try again or type.", true)
         }
     }
 
     private val keyboard = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         when (result.resultCode) {
-            Activity.RESULT_OK -> workspace.receiveInput(InputType.TEXT, result.data?.let {
+            Activity.RESULT_OK -> workspace.receiveInput(CaptureMethod.TEXT, result.data?.let {
                 RemoteInput.getResultsFromIntent(it)?.getCharSequence(THOUGHT)?.toString()
             })
-            Activity.RESULT_CANCELED -> workspace.endInput(InputType.TEXT, "Text entry canceled.")
+            Activity.RESULT_CANCELED -> workspace.endInput(CaptureMethod.TEXT, "Text entry canceled.")
             else -> workspace.useInlineText()
         }
     }
@@ -56,21 +56,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun speak() {
-        if (!workspace.startInput(InputType.VOICE)) return
+        if (!workspace.startInput(CaptureMethod.DICTATION)) return
         val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, resources.configuration.locales[0].toLanguageTag())
         try {
             speech.launch(request)
         } catch (_: ActivityNotFoundException) {
-            workspace.endInput(InputType.VOICE, "Speech unavailable. You can type instead.", true)
+            workspace.endInput(CaptureMethod.DICTATION, "Speech unavailable. You can type instead.", true)
         } catch (_: SecurityException) {
-            workspace.endInput(InputType.VOICE, "Could not open speech. You can type instead.", true)
+            workspace.endInput(CaptureMethod.DICTATION, "Could not open speech. You can type instead.", true)
         }
     }
 
     private fun type() {
-        if (!workspace.startInput(InputType.TEXT)) return
+        if (!workspace.startInput(CaptureMethod.TEXT)) return
         val request = RemoteInputIntentHelper.createActionRemoteInputIntent()
         val field = RemoteInput.Builder(THOUGHT).setLabel("Type a thought").setAllowFreeFormInput(true).build()
         RemoteInputIntentHelper.putRemoteInputsExtra(request, listOf(field))

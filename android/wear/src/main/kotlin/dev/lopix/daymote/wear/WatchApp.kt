@@ -46,7 +46,7 @@ import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.OutlinedButton
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.CaptureMethod
 
 @Composable
 internal fun WatchApp(workspace: WatchWorkspace, speak: () -> Unit, type: () -> Unit) {
@@ -108,9 +108,9 @@ private fun CaptureScreen(workspace: WatchWorkspace, speak: () -> Unit, type: ()
             if (showPending) workspace.pending.forEach { drop ->
                 item(key = drop.payload.id.toString()) {
                     Column {
-                        Transcript(drop.payload.text ?: drop.payload.rawText, "Pending")
-                        if (drop.payload.text != null && drop.payload.text != drop.payload.rawText) {
-                            Transcript(drop.payload.rawText, "Original text")
+                        Transcript(drop.payload.displayText, "Pending")
+                        if (drop.payload.displayText != drop.payload.original) {
+                            Transcript(drop.payload.original, if (drop.payload.transcript != null) "Original transcript" else "Original text")
                         }
                         drop.error?.let { NoticeText(WatchNotice(it, true)) }
                     }
@@ -140,7 +140,7 @@ private fun ReviewScreen(workspace: WatchWorkspace, review: WatchReview, connect
         editing = false
     }
     WatchList {
-        item { WatchTitle(if (review.input.type == InputType.VOICE) "Review speech" else "Review text") }
+        item { WatchTitle(if (review.input.type == CaptureMethod.DICTATION) "Review speech" else "Review text") }
         workspace.notice?.takeIf { it.error }?.let { notice -> item { NoticeText(notice) } }
         if (editing) {
             item {
@@ -163,7 +163,7 @@ private fun ReviewScreen(workspace: WatchWorkspace, review: WatchReview, connect
             if (workspace.url == null) item { SecondaryAction("Connection", !workspace.busy, connect) }
             item { SecondaryAction("Edit text", !workspace.busy) { editing = true } }
             if (review.text != review.raw) {
-                item { Transcript(review.raw, if (review.input.type == InputType.VOICE) "Original transcript" else "Original text") }
+                item { Transcript(review.raw, if (review.input.type == CaptureMethod.DICTATION) "Original transcript" else "Original text") }
             }
             item { SecondaryAction("Cancel", !workspace.busy, workspace::cancelReview) }
         }
@@ -178,16 +178,16 @@ private fun InlineTextScreen(workspace: WatchWorkspace) {
         item { WatchTitle("Type a thought") }
         item {
             WatchField("Thought", text, workspace::changeInlineText, multiline = true, openKeyboard = true) {
-                if (validWatchText(text)) workspace.receiveInput(InputType.TEXT, text)
+                if (validWatchText(text)) workspace.receiveInput(CaptureMethod.TEXT, text)
             }
         }
         item { PrimaryAction("Review", {
             keyboard?.hide()
-            workspace.receiveInput(InputType.TEXT, text)
+            workspace.receiveInput(CaptureMethod.TEXT, text)
         }, validWatchText(text)) }
         item { SecondaryAction("Cancel") {
             keyboard?.hide()
-            workspace.endInput(InputType.TEXT, "Text entry canceled.")
+            workspace.endInput(CaptureMethod.TEXT, "Text entry canceled.")
         } }
     }
 }

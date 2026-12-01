@@ -14,7 +14,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.await
 import dev.lopix.daymote.core.CaptureApiException
-import dev.lopix.daymote.core.CaptureCreate
+import dev.lopix.daymote.core.MemoryCreate
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -39,7 +39,7 @@ class NativeRuntime private constructor(private val context: Context) : Outbox {
     override fun observe(connection: DeviceConnection) = queue.revision
         .map { queue.snapshot(connection.scope) }.flowOn(Dispatchers.IO)
 
-    override suspend fun enqueue(connection: DeviceConnection, capture: CaptureCreate) = withContext(Dispatchers.IO) {
+    override suspend fun enqueue(connection: DeviceConnection, capture: MemoryCreate) = withContext(Dispatchers.IO) {
         queue.enqueue(connection.scope, capture)
         trace("queue_committed")
         // A successor covers a write that lands after an active worker's final read.

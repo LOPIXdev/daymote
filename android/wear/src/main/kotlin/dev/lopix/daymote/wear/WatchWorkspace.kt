@@ -8,7 +8,7 @@ import androidx.lifecycle.viewModelScope
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.CaptureSource
 import dev.lopix.daymote.core.DeviceRole
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.Outbox
@@ -22,10 +22,12 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class InputAttempt(val draft: CaptureDraft, val type: InputType)
+internal data class InputAttempt(val draft: CaptureDraft, val type: CaptureMethod)
 
+/** A reviewed watch capture. A single accepted recognition result is the one transcript segment. */
 internal data class WatchReview(val input: InputAttempt, val raw: String, val text: String) {
-    fun payload() = input.draft.payload(CaptureSource.WEAR, input.type, raw, text.takeUnless { it == raw })
+    fun payload() = if (input.type == CaptureMethod.DICTATION) input.draft.dictation(CaptureSource.WEAR, listOf(raw), text)
+    else input.draft.text(CaptureSource.WEAR, raw, text)
 }
 
 internal data class WatchNotice(val text: String, val error: Boolean = false)
@@ -82,20 +84,20 @@ internal class WatchWorkspace(
         }
     }
 
-    fun startInput(type: InputType): Boolean {
+    fun startInput(type: CaptureMethod): Boolean {
         if (activeInput != null || review != null) return false
         activeInput = InputAttempt(beginDraft(), type)
         notice = null
         return true
     }
 
-    fun receiveInput(type: InputType, text: String?) {
+    fun receiveInput(type: CaptureMethod, text: String?) {
         val attempt = activeInput?.takeIf { it.type == type } ?: return
         activeInput = null
         inlineText = false
         inlineDraft = ""
         if (text == null || !validWatchText(text)) {
-            val message = if (type == InputType.VOICE) "No usable transcript. Try again or type."
+            val message = if (type == CaptureMethod.DICTATION) "No usable transcript. Try again or type."
             else "Enter some text and try again."
             notice = WatchNotice(message, error = true)
             return
@@ -103,7 +105,7 @@ internal class WatchWorkspace(
         review = WatchReview(attempt, raw = text, text = text)
     }
 
-    fun endInput(type: InputType, message: String, error: Boolean = false) {
+    fun endInput(type: CaptureMethod, message: String, error: Boolean = false) {
         if (activeInput?.type != type) return
         activeInput = null
         inlineText = false
@@ -112,7 +114,7 @@ internal class WatchWorkspace(
     }
 
     fun useInlineText() {
-        if (activeInput?.type == InputType.TEXT) inlineText = true
+        if (activeInput?.type == CaptureMethod.TEXT) inlineText = true
     }
 
     fun changeInlineText(text: String) {

@@ -1,12 +1,16 @@
+@file:UseSerializers(UuidSerializer::class)
+
 package dev.lopix.daymote.core
 
 import java.io.IOException
 import java.net.ProtocolException
 import java.time.DateTimeException
+import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.UseSerializers
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -61,9 +65,12 @@ class CaptureApiConfig(
 }
 
 class CaptureApiException(val status: Int, val detail: String?) :
-    IOException("Capture API returned HTTP $status.")
+    IOException("Daymote API returned HTTP $status.")
 
-/** Blocking client. Call from a worker thread and retain the original payload across retries. */
+/**
+ * Blocking client for the canonical Memory API. Call from a worker thread and retain the original payload across
+ * retries. Every successful create is checked against the exact submitted identity and originals.
+ */
 class CaptureApi(private val config: CaptureApiConfig) {
     private val http = OkHttpClient.Builder()
         .followRedirects(false)
@@ -71,7 +78,7 @@ class CaptureApi(private val config: CaptureApiConfig) {
         .retryOnConnectionFailure(false)
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
-    private val captures = config.base.newBuilder().encodedPath("/api/v1/captures").build()
+    private val memories = config.base.newBuilder().encodedPath("/api/v1/memories").build()
 
     fun verifyEnrollment() {
         val url = config.base.newBuilder().encodedPath("/api/v1/auth/device").build()
@@ -81,29 +88,72 @@ class CaptureApi(private val config: CaptureApiConfig) {
         }
     }
 
-    fun create(capture: CaptureCreate): CaptureAcknowledgement {
-        val content = request(captures, "POST", setOf(200, 201), encode(capture))
-        val ack = if (config.role == DeviceRole.CAPTURE) {
-            decode<CaptureAcknowledgement>(content)
+    fun create(memory: MemoryCreate): CaptureReceipt {
+        val content = request(memories, "POST", setOf(200, 201), encode(memory))
+        val receipt = if (config.role == DeviceRole.CAPTURE) {
+            decode<CaptureReceipt>(content)
         } else {
-            val record = decode<CaptureRecord>(content)
-            if (record.rawText != capture.rawText || record.source != capture.source || record.inputType != capture.inputType) {
-                throw ProtocolException("Capture response did not acknowledge the original payload.")
+            val record = decode<MemoryRecord>(content)
+            if (!record.acknowledges(memory)) throw ProtocolException("Memory response did not acknowledge the original payload.")
+            CaptureReceipt(record.id, record.capturedAt, record.receivedAt)
+        }
+        if (receipt.id != memory.id || receipt.capturedAt != memory.capturedAt) {
+            throw ProtocolException("Memory response did not acknowledge the original payload.")
+        }
+        return receipt
+    }
+
+    /** Reads every page of one journal day in ascending capture order. */
+    fun listDay(day: LocalDate): List<MemoryRecord> {
+        val items = mutableListOf<MemoryRecord>()
+        var cursor: String? = null
+        var zone: String? = null
+        repeat(MAX_DAY_PAGES) {
+            val url = memories.newBuilder().addQueryParameter("day", day.toString()).addQueryParameter("limit", "100")
+                .apply { cursor?.let { addQueryParameter("cursor", it) } }.build()
+            val page = decode<MemoryPage>(request(url, "GET", setOf(200)))
+            if (page.fromDay != day.toString() || page.toDay != day.toString() || (zone != null && zone != page.journalZone)) {
+                throw ProtocolException("Journal page did not match the requested day.")
             }
-            CaptureAcknowledgement(record.id, record.capturedAt, record.receivedAt)
+            zone = page.journalZone
+            items += page.items
+            cursor = page.nextCursor ?: return items
         }
-        if (ack.id != capture.id || ack.capturedAt != capture.capturedAt) {
-            throw ProtocolException("Capture response did not acknowledge the original payload.")
-        }
-        return ack
+        throw ProtocolException("Journal day exceeded the client page limit.")
     }
 
-    fun list(): List<CaptureRecord> = decode(request(captures, "GET", setOf(200)))
+    fun get(id: UUID): MemoryRecord = decode(request(memoryUrl(id), "GET", setOf(200)))
 
-    fun edit(id: UUID, text: String): CaptureRecord {
-        val url = captures.newBuilder().addPathSegment(id.toString()).build()
-        return decode(request(url, "PATCH", setOf(200), encode(CaptureEdit(text))))
+    fun getRevision(memoryId: UUID, revisionId: UUID): RevisionRecord =
+        decode(request(memoryUrl(memoryId).newBuilder().addPathSegment("revisions").addPathSegment(revisionId.toString()).build(), "GET", setOf(200)))
+
+    /**
+     * Writes a manual display snapshot at the record's version and carries its current note forward. After a lost or
+     * unverifiable reply, the revision is read back by its own ID before the failure is reported.
+     */
+    fun revise(record: MemoryRecord, revisionId: UUID, text: String): MemoryRecord {
+        val note = record.currentNote
+        val url = memoryUrl(record.id).newBuilder().addPathSegment("revisions").build()
+        val revision = try {
+            decode<RevisionRecord>(request(url, "POST", setOf(201), encode(RevisionWrite(revisionId, record.version, text, note))))
+        } catch (error: IOException) {
+            val maybeCommitted = error !is CaptureApiException || (error.status == 409 && error.detail == "revision_conflict")
+            if (!maybeCommitted) throw error
+            try {
+                getRevision(record.id, revisionId)
+            } catch (_: IOException) {
+                throw error
+            }
+        }
+        if (revision.id != revisionId || revision.text != text || revision.note != note ||
+            revision.inputVersion != record.version || revision.resultVersion != record.version + 1
+        ) {
+            throw ProtocolException("Revision response did not acknowledge the submitted snapshot.")
+        }
+        return record.copy(version = revision.resultVersion, currentRevision = revision)
     }
+
+    private fun memoryUrl(id: UUID) = memories.newBuilder().addPathSegment(id.toString()).build()
 
     private fun request(
         url: HttpUrl,
@@ -132,13 +182,18 @@ class CaptureApi(private val config: CaptureApiConfig) {
     private inline fun <reified T> decode(value: String): T = try {
         json.decodeFromString(value)
     } catch (_: IllegalArgumentException) {
-        throw ProtocolException("Capture API returned invalid JSON data.")
+        throw ProtocolException("Daymote API returned invalid JSON data.")
     } catch (_: DateTimeException) {
-        throw ProtocolException("Capture API returned an invalid timestamp.")
+        throw ProtocolException("Daymote API returned an invalid timestamp.")
     }
 
     @Serializable
-    private data class CaptureEdit(val text: String)
+    private data class RevisionWrite(
+        val id: UUID,
+        @SerialName("expected_version") val expectedVersion: Long,
+        val text: String,
+        val note: String? = null,
+    )
 
     @Serializable
     private data class Enrollment(@SerialName("owner_id") val ownerId: String, val role: String)
@@ -147,10 +202,13 @@ class CaptureApi(private val config: CaptureApiConfig) {
     private data class ApiErrorBody(val detail: String)
 
     private companion object {
+        const val MAX_DAY_PAGES = 20
         val json = Json { ignoreUnknownKeys = true }
         val jsonMediaType = "application/json".toMediaType()
         val safeErrorDetails = setOf(
-            "unauthorized", "insufficient_scope", "capture_not_found", "capture_id_conflict", "capture_deleted",
+            "unauthorized", "insufficient_scope", "memory_not_found", "revision_not_found", "memory_id_conflict",
+            "memory_deleted", "revision_conflict", "invalid_request", "invalid_cursor", "media_upload_unavailable",
+            "request_too_large", "unsupported_media_type",
         )
     }
 }

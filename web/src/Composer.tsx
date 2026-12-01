@@ -1,9 +1,9 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { beginDraft, payload, validText, type Capture } from './captures'
+import { beginDraft, textMemory, validText, type MemoryCreate } from './memories'
 import type { Scratch } from './App'
 import { Icon } from './Icon'
 
-export function Composer({ save, scratch }: { save: (drop: Capture) => Promise<void>, scratch: Scratch }) {
+export function Composer({ save, scratch }: { save: (memory: MemoryCreate) => Promise<void>, scratch: Scratch }) {
   const [text, setText] = useState(scratch.text)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -19,11 +19,11 @@ export function Composer({ save, scratch }: { save: (drop: Capture) => Promise<v
     setError('')
     setFeedback('')
     try {
-      await save(payload(scratch.draft ?? beginDraft(), text))
+      await save(textMemory(scratch.draft ?? beginDraft(), text))
       setText('')
       scratch.draft = undefined
       scratch.text = ''
-      setFeedback('Drop saved.')
+      setFeedback('Saved on this device.')
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not save on this device. Your draft is still here.') }
     finally {
       submitting.current = false
@@ -48,7 +48,7 @@ export function Composer({ save, scratch }: { save: (drop: Capture) => Promise<v
     {error && <p role="alert">{error}</p>}
     <div className="actions">
       <span role="status">{size > 10000 ? 'Use up to 10,000 characters.' : feedback || <><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'}</kbd> + <kbd>Enter</kbd> to save</>}</span>
-      <button className="primary" disabled={busy || !validText(text)}>{busy ? 'Saving…' : 'Save drop'} <Icon name="arrow"/></button>
+      <button className="primary" disabled={busy || !validText(text)}>{busy ? 'Saving…' : 'Save entry'} <Icon name="arrow"/></button>
     </div>
   </form>
 }

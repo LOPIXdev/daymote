@@ -1,0 +1,130 @@
+"""Run the Kotlin LiveLoopbackTest against a disposable loopback Daymote API.
+
+Usage from the repository root, with the Android toolchain configured for Gradle:
+
+    .venv\\Scripts\\python.exe tools\\kotlin_live_loopback.py <gradle> <gradle args...>
+
+The driver creates a temporary SQLite database, synthetic owner and device credentials, and one entry through the
+same owner-session API surface the web client uses. Gradle receives only an exchange directory path. Afterwards the
+driver checks, as the owner, that the Kotlin capture-only and phone writes appear in the owner's journal day.
+Everything is deleted on exit. It never reads a configured or predecessor database.
+"""
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from backend.auth import issue_device  # noqa: E402
+from backend.storage import Storage  # noqa: E402
+
+PORT = int(os.environ.get("DAYMOTE_LIVE_PORT", "18475"))
+ORIGIN = "http://127.0.0.1:18471"
+DAY = "2026-11-29"
+WEB_TEXT = "  Web entry for Kotlin İ 🧪\r\n"
+
+
+def call(base, method, path, headers=None, body=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    request = urllib.request.Request(base + path, data=data, method=method, headers={
+        **({"Content-Type": "application/json"} if body is not None else {}), **(headers or {}),
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status, response.headers, json.loads(response.read() or b"null")
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, json.loads(error.read() or b"null")
+
+
+def wait_ready(base):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            if call(base, "GET", "/health")[0] == 200:
+                return
+        except OSError:
+            time.sleep(0.2)
+    raise RuntimeError(f"Live API did not start on port {PORT}.")
+
+
+def main(gradle_command: list[str]) -> int:
+    if not gradle_command:
+        print(__doc__)
+        return 2
+    with tempfile.TemporaryDirectory(prefix="daymote-live-") as directory:
+        database = Path(directory) / "live.sqlite3"
+        storage = Storage(database)
+        storage.initialize()
+        expires_at = int(time.time()) + 3600
+        _, phone_token = issue_device(storage, "phone", expires_at)
+        _, capture_token = issue_device(storage, "capture", expires_at)
+        owner_secret = secrets.token_urlsafe(32)
+        environment = {
+            **os.environ, "DAYMOTE_DB_PATH": str(database), "DAYMOTE_OWNER_SECRET": owner_secret,
+            "DAYMOTE_SECURE_COOKIE": "false", "DAYMOTE_WEB_ORIGIN": ORIGIN, "DAYMOTE_JOURNAL_ZONE": "Europe/Istanbul",
+        }
+        server = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--no-access-log"],
+            cwd=ROOT, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            base = f"http://127.0.0.1:{PORT}"
+            wait_ready(base)
+            status, headers, login = call(base, "POST", "/api/v1/auth/login", {"Origin": ORIGIN}, {"credential": owner_secret})
+            assert status == 200, status
+            cookie = headers.get("set-cookie").split(";", 1)[0]
+            owner = {"Origin": ORIGIN, "X-CSRF-Token": login["csrf_token"], "Cookie": cookie}
+            item = {"id": str(uuid4()), "capture_method": "text", "source": "web",
+                    "captured_at": "2026-11-29T10:00:00.000Z", "original_text": WEB_TEXT}
+            status, _, web_memory = call(base, "POST", "/api/v1/memories", owner, item)
+            assert status == 201, status
+            exchange = Path(directory) / "exchange"
+            exchange.mkdir()
+            (exchange / "input.json").write_text(json.dumps({
+                "api": base + "/api/v1", "phone_token": phone_token, "capture_token": capture_token, "day": DAY,
+                "web_memory": web_memory, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
+            }), encoding="utf-8")
+            result = subprocess.run(gradle_command, cwd=ROOT, env={**os.environ, "DAYMOTE_LIVE_EXCHANGE": str(exchange)})
+            if result.returncode:
+                return result.returncode
+            output_file = exchange / "output.json"
+            if not output_file.is_file():
+                print("FAIL LiveLoopbackTest did not run. Check that DAYMOTE_LIVE_EXCHANGE reached the test JVM.")
+                return 1
+            output = json.loads(output_file.read_text(encoding="utf-8"))
+            status, _, page = call(base, "GET", f"/api/v1/memories?day={DAY}", owner)
+            assert status == 200, status
+            rows = {row["id"]: row for row in page["items"]}
+            assert rows[web_memory["id"]]["original_text"] == WEB_TEXT
+            captured = rows[output["capture_id"]]
+            assert (captured["source"], captured["capture_method"]) == ("wear", "dictation"), captured["source"]
+            assert captured["transcript_segments"] == ["Watch segment one", "  segment two 💡\n"]
+            assert captured["original_transcript"] == "Watch segment one\n  segment two 💡\n"
+            assert captured["current_revision"]["text"] == "Watch reviewed"
+            assert captured["received_at"] == output["capture_received_at"]
+            typed = rows[output["phone_id"]]
+            assert (typed["original_text"], typed["version"], typed["current_revision"]["text"]) == (
+                "  Phone original\r\n", 2, "Phone revision")
+            assert [row["id"] for row in page["items"]] == sorted(rows, key=lambda key: (rows[key]["captured_at"], key))
+            denied = call(base, "GET", f"/api/v1/memories?day={DAY}", {"Authorization": f"Bearer {capture_token}"})[0]
+            assert denied == 403, denied
+            print("PASS live loopback: Kotlin phone read the web entry, capture-only write reached the owner's day "
+                  "without read access, phone revision and stale-version conflict over real HTTP and SQLite.")
+            return 0
+        finally:
+            server.terminate()
+            server.wait(10)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

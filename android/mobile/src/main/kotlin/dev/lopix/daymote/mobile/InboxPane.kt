@@ -30,8 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.lopix.daymote.core.CaptureRecord
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.MemoryRecord
 import java.util.UUID
 
 @Composable
@@ -51,15 +50,15 @@ internal fun InboxPane(
     val sessions = remember(records) { inboxSessions(records.orEmpty()) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        item { SectionTitle("Inbox") }
+        item { SectionTitle("Today") }
         if (workspace.url == null) {
             if (!workspace.busy) item { Button(onClick = onConnect) { Text("Set up a connection") } }
         } else {
-            item { OutlinedButton(onClick = workspace::refreshInbox, enabled = !workspace.busy) { Text("Refresh inbox") } }
+            item { OutlinedButton(onClick = workspace::refreshInbox, enabled = !workspace.busy) { Text("Refresh today") } }
             workspace.inboxError?.let { error -> item { StatusText(error, error = true) } }
-            if (records == null && workspace.busy) item { StatusText("Loading inbox…") }
+            if (records == null && workspace.busy) item { StatusText("Loading today…") }
             if (workspace.pending.isNotEmpty()) item { PendingDrops(workspace, copy) }
-            if (records?.isEmpty() == true) item { Text("No synced drops yet.") }
+            if (records?.isEmpty() == true) item { Text("Nothing synced today yet.") }
         }
         sessions.forEach { session ->
             val first = session.first()
@@ -76,7 +75,7 @@ internal fun InboxPane(
                 ) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         RecordMetadata(drop)
-                        Text(drop.text, style = MaterialTheme.typography.bodyLarge, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                        Text(drop.displayText, style = MaterialTheme.typography.bodyLarge, maxLines = 4, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -86,29 +85,29 @@ internal fun InboxPane(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DropDetail(workspace: MobileWorkspace, record: CaptureRecord, onBack: () -> Unit, copy: (String) -> Unit) {
+private fun DropDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack: () -> Unit, copy: (String) -> Unit) {
     val edit = workspace.edit?.takeIf { it.id == record.id }
     var copied by remember(record.id) { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TextButton(onClick = onBack) { Text("Back to inbox") }
-        SectionTitle("Review drop")
+        TextButton(onClick = onBack) { Text("Back to today") }
+        SectionTitle("Review entry")
         DropPanel {
             RecordMetadata(record)
             if (edit == null) {
-                DropText("Display text", record.text)
+                DropText("Display text", record.displayText)
             } else {
                 OutlinedTextField(edit.text, workspace::changeEdit, Modifier.fillMaxWidth(),
                     enabled = !workspace.busy, label = { Text("Display text") }, minLines = 3, maxLines = 8,
                     isError = !validText(edit.text),
                     supportingText = if (!validText(edit.text)) ({ Text("Enter 1–10,000 characters with some text.") }) else null)
             }
-            DropText("Original text", record.rawText)
+            DropText(if (record.originalTranscript != null) "Original transcript" else "Original text", record.original)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (edit == null) {
                     OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = !workspace.busy) { Text("Edit") }
-                    TextButton(onClick = { copy(record.text); copied = "Display text copied." }) { Text("Copy") }
-                    TextButton(onClick = { copy(record.rawText); copied = "Original text copied." }) { Text("Copy original") }
+                    TextButton(onClick = { copy(record.displayText); copied = "Display text copied." }) { Text("Copy") }
+                    TextButton(onClick = { copy(record.original); copied = "Original copied." }) { Text("Copy original") }
                 } else {
                     Button(onClick = { workspace.saveEdit(record) }, enabled = !workspace.busy && validText(edit.text)) {
                         Text("Save edit")
@@ -123,8 +122,7 @@ private fun DropDetail(workspace: MobileWorkspace, record: CaptureRecord, onBack
 }
 
 @Composable
-private fun RecordMetadata(record: CaptureRecord) {
-    val input = if (record.inputType == InputType.VOICE) "Voice" else "Text"
-    Text("${record.source.label()} · $input · ${displayTime(record.capturedAt)}",
+private fun RecordMetadata(record: MemoryRecord) {
+    Text("${record.source.label()} · ${record.captureMethod.label()} · ${displayTime(record.capturedAt)}",
         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }

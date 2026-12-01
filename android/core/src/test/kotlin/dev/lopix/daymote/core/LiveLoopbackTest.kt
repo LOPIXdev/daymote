@@ -1,0 +1,91 @@
+package dev.lopix.daymote.core
+
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.util.UUID
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+
+/**
+ * Real HTTP interoperability against a disposable loopback backend started by `tools/kotlin_live_loopback.py`.
+ * Skipped in ordinary unit runs. The driver supplies synthetic credentials and a web-created entry through an
+ * exchange file and verifies the owner's view of this test's writes afterwards.
+ */
+class LiveLoopbackTest {
+    @Test
+    fun `kotlin phone and capture clients share one live store with the web owner`() {
+        val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
+        assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
+        val input = Json.parseToJsonElement(File(exchange!!, "input.json").readText()).jsonObject
+        fun text(key: String) = input.getValue(key).jsonPrimitive.content
+        val phone = CaptureApi(CaptureApiConfig(text("api"), text("phone_token"), allowDebugHttp = true))
+        val capture = CaptureApi(CaptureApiConfig(text("api"), text("capture_token"), allowDebugHttp = true))
+        val day = LocalDate.parse(text("day"))
+        val web = input.getValue("web_memory").jsonObject
+        val webId = UUID.fromString(web.getValue("id").jsonPrimitive.content)
+        phone.verifyEnrollment()
+        capture.verifyEnrollment()
+
+        // The independent phone client reads the entry the web owner session created, byte for byte.
+        val fromPhone = phone.get(webId)
+        assertEquals(web.getValue("original_text").jsonPrimitive.content, fromPhone.originalText)
+        assertEquals(Triple(CaptureSource.WEB, CaptureMethod.TEXT, web.getValue("received_at").jsonPrimitive.content),
+            Triple(fromPhone.source, fromPhone.captureMethod, fromPhone.receivedAt.toString().let { stamp(it) }))
+        assertTrue(phone.listDay(day).any { it == fromPhone })
+
+        // Capture-only creates with exact accepted segments and an idempotent receipt, without any read access.
+        val dictation = CaptureDraft(UUID.randomUUID(), Instant.parse(text("capture_at")))
+            .dictation(CaptureSource.WEAR, listOf("Watch segment one", "  segment two 💡\n"), "Watch reviewed")
+        val receipt = capture.create(dictation)
+        assertEquals(receipt, capture.create(dictation))
+        for (denied in listOf({ capture.listDay(day) }, { capture.get(webId) }, { capture.get(dictation.id) })) {
+            val error = assertThrows(CaptureApiException::class.java) { denied() }
+            assertEquals(403 to "insufficient_scope", error.status to error.detail)
+        }
+        val conflict = assertThrows(CaptureApiException::class.java) {
+            capture.create(dictation.copy(transcriptSegments = listOf("Changed")))
+        }
+        assertEquals(409 to "memory_id_conflict", conflict.status to conflict.detail)
+
+        // The phone sees the capture-only entry, revises with an expected version, and a stale write conflicts.
+        val captured = phone.get(dictation.id)
+        assertTrue(captured.acknowledges(dictation))
+        assertEquals("Watch segment one\n  segment two 💡\n", captured.originalTranscript)
+        val typed = CaptureDraft(UUID.randomUUID(), Instant.parse(text("phone_at"))).text(CaptureSource.ANDROID, "  Phone original\r\n", "Phone reviewed")
+        val phoneReceipt = phone.create(typed)
+        assertEquals(phoneReceipt, phone.create(typed))
+        val before = phone.get(typed.id)
+        assertEquals(1L, before.version)
+        val revised = phone.revise(before, UUID.randomUUID(), "Phone revision")
+        assertEquals(2L to "  Phone original\r\n", revised.version to revised.original)
+        assertEquals(revised, phone.get(typed.id))
+        val stale = assertThrows(CaptureApiException::class.java) { phone.revise(before, UUID.randomUUID(), "Stale") }
+        assertEquals(409 to "revision_conflict", stale.status to stale.detail)
+        assertNull(phone.listDay(day).firstOrNull { it.id == dictation.id }?.currentRevision?.text?.takeIf { it != "Watch reviewed" })
+
+        File(exchange, "output.json").writeText(JsonObject(mapOf(
+            "capture_id" to JsonPrimitive(dictation.id.toString()),
+            "capture_received_at" to JsonPrimitive(stamp(receipt.receivedAt.toString())),
+            "phone_id" to JsonPrimitive(typed.id.toString()),
+        )).toString())
+    }
+
+    /** Server UTC stamps always carry six fractional digits. */
+    private fun stamp(value: String): String {
+        val instant = Instant.parse(value)
+        return "%sT%02d:%02d:%02d.%06dZ".format(
+            instant.toString().substring(0, 10), instant.atZone(java.time.ZoneOffset.UTC).hour,
+            instant.atZone(java.time.ZoneOffset.UTC).minute, instant.atZone(java.time.ZoneOffset.UTC).second, instant.nano / 1000,
+        )
+    }
+}

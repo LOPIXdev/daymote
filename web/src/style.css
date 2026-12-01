@@ -97,6 +97,11 @@ kbd, .metadata, .latest time { font-family: var(--mono); font-size: .78rem; }
 kbd { border: 1px solid var(--line); padding: 2px 5px; border-radius: 4px; background: var(--paper); }
 .section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 28px 0 10px; color: var(--muted); }
 .section-head h2 { margin: 0; color: var(--ink); font-size: 1.6rem; }
+.day-nav h2 { flex: 1 1 100%; order: -1; font-size: 1.35rem; }
+.day-pick { display: inline-flex; align-items: center; gap: 6px; font-size: .875rem; }
+.day-pick input { width: auto; min-height: 44px; margin: 0; padding: 8px; }
+.cluster > h2 { margin: 0; padding: 20px clamp(16px, 4vw, 32px) 0; font-size: 1.1rem; }
+.quarantine [role=alert] { margin-top: 0; }
 .empty { display: flex; align-items: center; gap: 18px; }
 .empty h2 { font-size: 1.35rem; }
 .empty p, .empty .icon-tile { margin: 0; }

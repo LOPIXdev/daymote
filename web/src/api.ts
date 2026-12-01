@@ -16,7 +16,8 @@ export function requiresLogin(error: unknown) {
 export function errorMessage(error: unknown) {
   if (requiresLogin(error)) return 'Sign in again to continue.'
   if (error instanceof ApiError && error.detail === 'origin_not_allowed') return 'This address is not configured for sign-in. Check the web origin.'
-  if (error instanceof ApiError && error.status === 404) return 'This drop is no longer in your inbox.'
+  if (error instanceof ApiError && error.status === 404) return 'This entry is no longer in your journal.'
+  if (error instanceof ApiError && error.detail === 'revision_conflict') return 'This entry changed elsewhere. The timeline now shows the latest version.'
   return 'Could not reach or verify the service. Please try again.'
 }
 

@@ -2,9 +2,10 @@ package dev.lopix.daymote.mobile
 
 import androidx.lifecycle.viewModelScope
 import dev.lopix.daymote.core.CaptureDraft
-import dev.lopix.daymote.core.CaptureRecord
+import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.core.CaptureSource
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.InitialReview
+import dev.lopix.daymote.core.MemoryRecord
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.FakeOutbox
@@ -12,6 +13,7 @@ import dev.lopix.daymote.nativecapture.QueueFailure
 import dev.lopix.daymote.nativecapture.QueueSnapshot
 import java.io.IOException
 import java.time.Instant
+import java.time.LocalDate
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -24,6 +26,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -41,6 +45,8 @@ class MobileWorkspaceTest {
     private val token = "dm1.$ownerId.phone.${"b".repeat(32)}.${"t".repeat(43)}"
     private val foreignToken = token.replace(ownerId, "c".repeat(32))
     private val raw = "  A thought 💡\n"
+    private val day = LocalDate.parse("2026-11-29")
+    private val dayPath = "/api/v1/memories?day=2026-11-29&limit=100"
 
     @Test
     fun `local acceptance follows persistence and only an acknowledgement shows Synced`() = runTest {
@@ -61,7 +67,10 @@ class MobileWorkspaceTest {
             val saved = model.pending.single().payload
             assertEquals(started?.id, saved.id)
             assertEquals(started?.capturedAt, saved.capturedAt)
-            assertEquals(raw, saved.rawText)
+            assertEquals(raw, saved.originalText)
+            assertEquals(CaptureMethod.TEXT, saved.captureMethod)
+            assertEquals(CaptureSource.ANDROID, saved.source)
+            assertNull(saved.initialReview)
             assertEquals("Saved on device · Pending", model.captureStatus)
             assertEquals("", model.editor.text)
             assertEquals(0, server.requestCount)
@@ -132,9 +141,11 @@ class MobileWorkspaceTest {
             model.saveDraft()
             advanceUntilIdle()
             val sent = model.pending.single().payload
-            assertEquals(raw, sent.rawText)
-            assertEquals("  Edited again\nthird thought ", sent.text)
-            assertEquals(InputType.VOICE, sent.inputType)
+            assertEquals(listOf(raw, "second thought", "third thought "), sent.transcriptSegments)
+            assertEquals("$raw\nsecond thought\nthird thought ", sent.transcript)
+            assertNull(sent.originalText)
+            assertEquals(InitialReview(text = "  Edited again\nthird thought "), sent.initialReview)
+            assertEquals(CaptureMethod.DICTATION, sent.captureMethod)
             assertEquals(id, sent.id)
             assertEquals(captureTime, sent.capturedAt)
             assertNull(model.editor.draft)
@@ -208,7 +219,7 @@ class MobileWorkspaceTest {
             model.voiceResult(empty.round, null)
             assertTrue(model.offerSystemSpeech)
             model.changeText("Typed instead")
-            assertEquals(InputType.TEXT, model.editor.payload()?.inputType)
+            assertEquals(CaptureMethod.TEXT, model.editor.payload()?.captureMethod)
             assertNull(model.beginVoice(SpeechEngine.SYSTEM, SpeechLanguage.SYSTEM))
             model.changeText("")
             val fresh = checkNotNull(model.beginVoice(SpeechEngine.SYSTEM, SpeechLanguage.SYSTEM))
@@ -233,14 +244,14 @@ class MobileWorkspaceTest {
             model.saveConnection(url, token.replace(".phone.", ".capture."))
             advanceUntilIdle()
             assertTrue(model.settingsStatus.orEmpty().contains("phone device token"))
-            assertEquals(raw, model.pending.single().payload.rawText)
+            assertEquals(raw, model.pending.single().payload.originalText)
             model.saveConnection(url, foreignToken)
             advanceUntilIdle()
             assertTrue(model.pending.isEmpty())
             val replacement = token.substringBeforeLast('.') + "." + "y".repeat(43)
             model.saveConnection(url, replacement)
             advanceUntilIdle()
-            assertEquals(raw, model.pending.single().payload.rawText)
+            assertEquals(raw, model.pending.single().payload.originalText)
             model.forgetConnection()
             advanceUntilIdle()
             assertTrue(model.pending.isEmpty())
@@ -251,7 +262,7 @@ class MobileWorkspaceTest {
     fun `first inbox GET recovers from a disconnected response within one refresh`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(disconnect())
-            server.enqueue(response(200, "[${record()}]"))
+            server.enqueue(response(200, page(record())))
 
             model.refreshInbox()
             advanceUntilIdle()
@@ -263,7 +274,7 @@ class MobileWorkspaceTest {
             repeat(2) {
                 val request = server.takeRequest()
                 assertEquals("GET", request.method)
-                assertEquals("/api/v1/captures", request.path)
+                assertEquals(dayPath, request.path)
             }
         }
     }
@@ -271,7 +282,7 @@ class MobileWorkspaceTest {
     @Test
     fun `two broken inbox responses keep same connection records and show a refresh error`() = runTest {
         exercise { model, server, _ ->
-            server.enqueue(response(200, "[${record()}]"))
+            server.enqueue(response(200, page(record())))
             model.refreshInbox()
             advanceUntilIdle()
             val previous = checkNotNull(model.records)
@@ -284,7 +295,7 @@ class MobileWorkspaceTest {
             assertEquals("Could not reach the API. Check your connection and try again.", model.inboxError)
             assertFalse(model.busy)
 
-            server.enqueue(response(200, "[]"))
+            server.enqueue(response(200, page()))
             model.refreshInbox()
             advanceUntilIdle()
             assertEquals(4, server.requestCount)
@@ -296,13 +307,13 @@ class MobileWorkspaceTest {
     @Test
     fun `leaving inbox cancels the scheduled retry before changing credentials`() = runTest {
         exercise { model, server, _ ->
-            server.enqueue(response(200, "[${record()}]"))
+            server.enqueue(response(200, page(record())))
             model.refreshInbox()
             advanceUntilIdle()
             assertEquals(id, model.records?.single()?.id)
 
             server.enqueue(disconnect())
-            server.enqueue(response(200, "[]"))
+            server.enqueue(response(200, page()))
             model.refreshInbox()
             runCurrent()
             assertEquals(2, server.requestCount)
@@ -326,7 +337,7 @@ class MobileWorkspaceTest {
     @Test
     fun `invalid responses are not retried and an auth rejection clears previous records`() = runTest {
         exercise { model, server, _ ->
-            server.enqueue(response(200, "[${record()}]"))
+            server.enqueue(response(200, page(record())))
             model.refreshInbox()
             advanceUntilIdle()
 
@@ -355,36 +366,53 @@ class MobileWorkspaceTest {
     }
 
     @Test
-    fun `inbox edit saves only display text and preserves draft after a failed request`() = runTest {
+    fun `revision keeps the original, retries with the same ID after a lost reply and reports stale versions`() = runTest {
         exercise { model, server, _ ->
-            server.enqueue(response(200, "[${record()}]"))
+            server.enqueue(response(200, page(record(note = "Kept note"))))
             model.refreshInbox()
             advanceUntilIdle()
             val original = checkNotNull(model.records).single()
             model.startEdit(original)
+            assertEquals(raw, model.edit?.text)
             model.changeEdit("Edited")
             server.enqueue(disconnect())
+            server.enqueue(response(404, """{"detail":"revision_not_found"}"""))
             model.saveEdit(original)
             advanceUntilIdle()
-            assertEquals(2, server.requestCount)
+            assertEquals(3, server.requestCount)
             assertEquals("Edited", model.edit?.text)
-            assertEquals(raw, model.records?.single()?.rawText)
+            assertEquals(original, model.records?.single())
             assertEquals("Could not reach the API. Check your connection and try again.", model.inboxError)
 
-            server.enqueue(response(200, record(text = "Edited")))
+            assertEquals("GET", server.takeRequest().method)
+            val firstWrite = server.takeRequest()
+            assertEquals("/api/v1/memories/$id/revisions", firstWrite.path)
+            val body = Json.parseToJsonElement(firstWrite.body.readUtf8()).jsonObject
+            assertEquals(setOf("id", "expected_version", "text", "note"), body.keys)
+            assertEquals(listOf("0", "Edited", "Kept note"), listOf("expected_version", "text", "note").map { body.getValue(it).jsonPrimitive.content })
+            val revisionId = body.getValue("id").jsonPrimitive.content
+            assertEquals("/api/v1/memories/$id/revisions/$revisionId", server.takeRequest().path)
+
+            server.enqueue(response(201, revision(revisionId, "Edited", "Kept note")))
             model.saveEdit(original)
             advanceUntilIdle()
             assertNull(model.edit)
-            assertEquals(original.copy(text = "Edited"), model.records?.single())
+            val updated = checkNotNull(model.records).single()
+            assertEquals(listOf("Edited", raw, "Kept note"), listOf(updated.displayText, updated.original, updated.currentNote))
+            assertEquals(1L, updated.version)
+            val retry = server.takeRequest()
+            assertEquals(firstWrite.path, retry.path)
+            assertEquals(revisionId, Json.parseToJsonElement(retry.body.readUtf8()).jsonObject.getValue("id").jsonPrimitive.content)
 
-            assertEquals("GET", server.takeRequest().method)
-            repeat(2) {
-                val edit = server.takeRequest()
-                assertEquals("PATCH", edit.method)
-                assertEquals("/api/v1/captures/$id", edit.path)
-                assertEquals("""{"text":"Edited"}""", edit.body.readUtf8())
-            }
-            assertEquals(3, server.requestCount)
+            model.startEdit(original)
+            model.changeEdit("Stale")
+            server.enqueue(response(409, """{"detail":"revision_conflict"}"""))
+            server.enqueue(response(404, """{"detail":"revision_not_found"}"""))
+            model.saveEdit(original)
+            advanceUntilIdle()
+            assertEquals("This entry changed elsewhere. Refresh to load the latest version.", model.inboxError)
+            assertEquals("Stale", model.edit?.text)
+            assertEquals(updated, model.records?.single())
         }
     }
 
@@ -426,7 +454,7 @@ class MobileWorkspaceTest {
             val model = MobileWorkspace(store, outbox, allowDebugHttp = true, io = dispatcher, beginDraft = {
                 val offset = draftsStarted++
                 CaptureDraft(UUID(id.mostSignificantBits, id.leastSignificantBits + offset), captureTime.plusSeconds(offset))
-            })
+            }, today = { day })
             try {
                 advanceUntilIdle()
                 test(model, server, outbox)
@@ -441,14 +469,25 @@ class MobileWorkspaceTest {
 
     private fun disconnect() = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
 
-    private fun record(text: String = raw) = """
+    private fun record(note: String? = null) = """
         {
-            "id":"$id", "raw_text":${Json.encodeToString(raw)}, "text":${Json.encodeToString(text)},
-            "captured_at":"$captureTime", "received_at":"$captureTime", "source":"android",
-            "input_type":"text"
+            "id":"$id", "captured_at":"$captureTime", "received_at":"$captureTime", "capture_method":"text",
+            "source":"android", "capture_offset_minutes":null, "capture_zone":null,
+            "original_text":${Json.encodeToString(raw)}, "original_transcript":null, "transcript_segments":[],
+            "original_note":${note?.let { Json.encodeToString(it) } ?: "null"}, "original_audio_asset_id":null, "assets":[],
+            "state":"ready", "version":0, "current_revision":null
         }
     """.trimIndent()
 
-    private fun item(id: String, time: Instant): CaptureRecord =
-        CaptureRecord(UUID.fromString(id), raw, raw, time, time, CaptureSource.ANDROID, InputType.TEXT)
+    private fun page(vararg items: String) =
+        """{"journal_zone":"Europe/Istanbul","from_day":"$day","to_day":"$day","items":[${items.joinToString(",")}],"next_cursor":null}"""
+
+    private fun revision(revisionId: String, text: String, note: String?) = """
+        {"id":"$revisionId","kind":"manual","provenance":"owner_manual","input_version":0,"source_revision_id":null,
+         "result_version":1,"created_at":"$captureTime","text":${Json.encodeToString(text)},
+         "note":${note?.let { Json.encodeToString(it) } ?: "null"}}
+    """.trimIndent()
+
+    private fun item(id: String, time: Instant): MemoryRecord =
+        MemoryRecord(UUID.fromString(id), time, time, CaptureMethod.TEXT, CaptureSource.ANDROID, originalText = raw, state = "ready", version = 0)
 }

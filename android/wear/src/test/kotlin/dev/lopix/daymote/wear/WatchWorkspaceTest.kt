@@ -2,7 +2,9 @@ package dev.lopix.daymote.wear
 
 import androidx.lifecycle.viewModelScope
 import dev.lopix.daymote.core.CaptureDraft
-import dev.lopix.daymote.core.InputType
+import dev.lopix.daymote.core.CaptureMethod
+import dev.lopix.daymote.core.CaptureSource
+import dev.lopix.daymote.core.InitialReview
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.FakeOutbox
@@ -34,11 +36,11 @@ class WatchWorkspaceTest {
     @Test
     fun `fake system speech result waits for review and keeps the exact first final transcript`() = runTest {
         exercise { watch, outbox ->
-            assertTrue(watch.startInput(InputType.VOICE))
+            assertTrue(watch.startInput(CaptureMethod.DICTATION))
             val input = checkNotNull(watch.activeInput)
-            assertFalse(watch.startInput(InputType.TEXT))
-            watch.receiveInput(InputType.VOICE, original)
-            watch.receiveInput(InputType.VOICE, "Late result")
+            assertFalse(watch.startInput(CaptureMethod.TEXT))
+            watch.receiveInput(CaptureMethod.DICTATION, original)
+            watch.receiveInput(CaptureMethod.DICTATION, "Late result")
             assertEquals(original, watch.review?.raw)
             assertEquals(original, watch.review?.text)
             watch.changeReview("Corrected")
@@ -49,9 +51,12 @@ class WatchWorkspaceTest {
             val body = watch.pending.single().payload
             assertEquals(input.draft.id, body.id)
             assertEquals(input.draft.capturedAt, body.capturedAt)
-            assertEquals(InputType.VOICE, body.inputType)
-            assertEquals(original, body.rawText)
-            assertEquals("Corrected", body.text)
+            assertEquals(CaptureMethod.DICTATION, body.captureMethod)
+            assertEquals(CaptureSource.WEAR, body.source)
+            assertEquals(listOf(original), body.transcriptSegments)
+            assertEquals(original, body.transcript)
+            assertNull(body.originalText)
+            assertEquals(InitialReview(text = "Corrected"), body.initialReview)
             assertEquals("Saved on watch · Pending", watch.notice?.text)
             watch.retryPending()
             advanceUntilIdle()
@@ -67,22 +72,22 @@ class WatchWorkspaceTest {
     @Test
     fun `fake canceled or empty speech and unavailable providers leave text capture usable`() = runTest {
         exercise { watch, _ ->
-            watch.startInput(InputType.VOICE)
-            watch.endInput(InputType.VOICE, "Speech canceled.")
-            watch.receiveInput(InputType.VOICE, "Late result")
+            watch.startInput(CaptureMethod.DICTATION)
+            watch.endInput(CaptureMethod.DICTATION, "Speech canceled.")
+            watch.receiveInput(CaptureMethod.DICTATION, "Late result")
             assertNull(watch.review)
             assertFalse(checkNotNull(watch.notice).error)
 
-            watch.startInput(InputType.VOICE)
-            watch.receiveInput(InputType.VOICE, " \n")
+            watch.startInput(CaptureMethod.DICTATION)
+            watch.receiveInput(CaptureMethod.DICTATION, " \n")
             assertNull(watch.review)
             assertTrue(checkNotNull(watch.notice).error)
 
-            watch.startInput(InputType.TEXT)
+            watch.startInput(CaptureMethod.TEXT)
             watch.useInlineText()
             assertTrue(watch.inlineText)
-            watch.receiveInput(InputType.TEXT, "Typed instead")
-            assertEquals(InputType.TEXT, watch.review?.input?.type)
+            watch.receiveInput(CaptureMethod.TEXT, "Typed instead")
+            assertEquals(CaptureMethod.TEXT, watch.review?.input?.type)
             assertFalse(watch.inlineText)
             watch.cancelReview()
             watch.saveReview()
@@ -95,9 +100,9 @@ class WatchWorkspaceTest {
     @Test
     fun `an unconfigured watch keeps the draft until an owner is set locally`() = runTest {
         exercise(connected = false) { watch, _ ->
-            watch.startInput(InputType.TEXT)
+            watch.startInput(CaptureMethod.TEXT)
             val started = watch.activeInput?.draft
-            watch.receiveInput(InputType.TEXT, original)
+            watch.receiveInput(CaptureMethod.TEXT, original)
             watch.saveReview()
             advanceUntilIdle()
             assertTrue(watch.pending.isEmpty())
@@ -115,17 +120,18 @@ class WatchWorkspaceTest {
             val body = watch.pending.single().payload
             assertEquals(started?.capturedAt, body.capturedAt)
             assertEquals(started?.id, body.id)
-            assertEquals(InputType.TEXT, body.inputType)
-            assertEquals(original, body.rawText)
-            assertNull(body.text)
+            assertEquals(CaptureMethod.TEXT, body.captureMethod)
+            assertEquals(original, body.originalText)
+            assertNull(body.initialReview)
+            assertTrue(body.transcriptSegments.isEmpty())
         }
     }
 
     @Test
     fun `blank oversized or invalid edited text cannot be saved`() = runTest {
         exercise { watch, _ ->
-            watch.startInput(InputType.TEXT)
-            watch.receiveInput(InputType.TEXT, original)
+            watch.startInput(CaptureMethod.TEXT)
+            watch.receiveInput(CaptureMethod.TEXT, original)
             watch.changeReview("\u0085\u00a0\n")
             watch.saveReview()
             advanceUntilIdle()
