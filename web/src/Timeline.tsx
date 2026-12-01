@@ -1,8 +1,10 @@
 import { useRef, useState } from 'react'
-import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources, type MemoryRecord } from './memories'
+import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources } from './memories'
 import { itemId, itemText, memoryOf, type TimelineItem } from './day'
 import { Icon } from './Icon'
 import { mediaStatusLabel } from './MediaDelivery'
+import { PrivateMedia } from './PrivateMedia'
+import type { PlaybackAccess } from './usePlaybackAccess'
 import { entryLink } from './navigation'
 import type { Quarantined, Queued } from './queue'
 
@@ -30,40 +32,32 @@ function Metadata({ item, zone, includeDay = false }: { item: TimelineItem, zone
   </div>
 }
 
-function MediaMetadata({ record, detail }: { record: MemoryRecord, detail: boolean }) {
-  if (!record.assets.length) return null
-  return <ul className="media-list" aria-label="Attachments">{record.assets.map(asset =>
-    <li key={asset.id}><strong>{assetLabels[asset.kind]}</strong>
-      {detail && <><span>{asset.display_filename}</span><span>{asset.mime_type} · {asset.size_bytes.toLocaleString('en-GB')} bytes</span></>}
-      <span>{asset.kind === 'image' ? 'Preview' : 'Playback'} available in SP5.3</span>
-    </li>)}
-  </ul>
-}
-
 // The journal currently renders Original only. Refined will use its own content renderer.
-function Original({ item, detail = false }: { item: TimelineItem, detail?: boolean }) {
+function Original({ item, access, detail = false }: { item: TimelineItem, access?: PlaybackAccess, detail?: boolean }) {
   const memory = memoryOf(item)
   const text = itemText(item)
   return <>
     {text && <p className="original">{text}</p>}
     {memory.original_note && <div className="original-note"><strong>Note</strong><p className="original">{memory.original_note}</p></div>}
-    {item.kind === 'synced' && <MediaMetadata record={item.record} detail={detail}/>}
+    {item.kind === 'synced' && access && item.record.assets.length > 0 && <ul className="journal-assets" aria-label="Original attachments">
+      {item.record.assets.map(asset => <PrivateMedia key={asset.id} memoryId={item.record.id} asset={asset} access={access} detail={detail}/>)}
+    </ul>}
     {item.kind === 'media' && <ul className="media-list" aria-label="Saved attachments">{item.job.memory.assets.map(asset =>
       <li key={asset.id}><strong>{assetLabels[asset.kind]}</strong><span>{asset.display_filename}</span></li>)}</ul>}
   </>
 }
 
-export function JournalCards({ items, zone }: { items: TimelineItem[], zone: string }) {
+export function JournalCards({ items, zone, access }: { items: TimelineItem[], zone: string, access: PlaybackAccess }) {
   return <div className="journal-cards" aria-label="Journal entries">{items.map(item =>
     <article key={itemId(item)} className="panel entry summary-card" data-id={itemId(item)}>
-      <Metadata item={item} zone={zone}/><Original item={item}/>
+      <Metadata item={item} zone={zone}/><Original item={item} access={access}/>
       <a className="control" href={entryLink(itemId(item))}>Open entry <Icon name="arrow"/></a>
     </article>)}
   </div>
 }
 
-export function EntryDetail({ item, zone, canDelete, remove, onError }: {
-  item: TimelineItem, zone: string, canDelete: boolean, remove: (id: string) => Promise<void>, onError: (cause: unknown) => void
+export function EntryDetail({ item, zone, access, canDelete, remove, onError }: {
+  item: TimelineItem, zone: string, access: PlaybackAccess, canDelete: boolean, remove: (id: string) => Promise<void>, onError: (cause: unknown) => void
 }) {
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -88,7 +82,7 @@ export function EntryDetail({ item, zone, canDelete, remove, onError }: {
       </time></dd></>}
     </dl>
     <h2>Original</h2>
-    <Original item={item} detail/>
+    <Original item={item} access={access} detail/>
     <div className="entry-actions">
       {text && <CopyText text={text} label="Copy original"/>}
       {item.kind !== 'synced' ? <a className="control" href="#settings">Manage delivery</a> : confirm ? <>

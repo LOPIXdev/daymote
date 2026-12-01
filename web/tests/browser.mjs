@@ -13,6 +13,7 @@ import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { mediaHarness, verifyMedia } from './media-browser.mjs'
 import { verifyCapture } from './capture-browser.mjs'
+import { verifyDesktop } from './desktop-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -551,11 +552,11 @@ try {
   await link('Back to journal').click()
   await mediaRow.getByRole('link', { name: 'Open entry' }).click()
   await page.getByText('synthetic-photo.png', { exact: true }).waitFor()
-  await page.getByText('Preview available in SP5.3').waitFor()
-  assert.equal(await mediaRow.locator('img, audio, video, .original').count(), 0)
-  assert.deepEqual(contentReads, [])
+  await mediaRow.getByRole('img', { name: 'Original photo synthetic-photo.png' }).waitFor()
+  assert.equal(await mediaRow.locator('audio, video, .original').count(), 0)
+  assert.ok(contentReads.length > 0 && contentReads.every(path => path === '/api/v1/memories' + mediaPath))
   await shot('entry-mobile', 390)
-  console.log('PASS no-store and authorization denials, independent capture-only creates and replay, phone revision compatibility, exact long clipboard originals and authenticated media metadata without content fetches.')
+  console.log('PASS no-store and authorization denials, independent capture-only creates and replay, phone revision compatibility, exact long clipboard originals and authenticated photo rendering.')
 
   // Authorization loss locks cached cards, details and drafts. Owner ID still scopes durable pending work.
   const held = 'Retain this pending capture'
@@ -697,6 +698,7 @@ try {
   console.log('PASS configured journal zone, midnight rollover, pre-midnight capture with late acknowledgement, scoped day queries and no uncaught page errors.')
 
   await verifyCapture(context, origin, rotated)
+  await verifyDesktop(context, origin, rotated, root)
   await verifyMedia(context, origin, rotated)
 } catch (error) {
   testFailure = error

@@ -16,6 +16,16 @@ export function pickerFormats(kind: MediaKind) {
   return Object.entries(formats[kind]).flatMap(([mime, extension]) => [mime, '.' + extension]).join(',')
 }
 
+export function droppedMediaKind(file: Pick<File, 'name' | 'type'>): MediaKind | undefined {
+  const kinds = Object.keys(formats) as MediaKind[]
+  const declared = kinds.find(kind => file.type.startsWith(kind + '/'))
+  if (declared) return declared
+  if (file.type && file.type !== 'application/octet-stream') return undefined
+  const extension = file.name.toLowerCase().split('.').at(-1)
+  const candidates = kinds.filter(kind => Object.values(formats[kind]).some(value => value === extension))
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 const aliases: Record<string, string> = {
   'image/jpg': 'image/jpeg', 'audio/x-wav': 'audio/wav', 'audio/wave': 'audio/wav',
   'audio/x-m4a': 'audio/mp4', 'audio/m4a': 'audio/mp4', 'audio/mp3': 'audio/mpeg',

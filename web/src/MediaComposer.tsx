@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './Icon'
-import { inspectMedia, LocalMediaError, pickerFormats, safeFilename, type MediaKind } from './mediaFormats'
+import { droppedMediaKind, inspectMedia, LocalMediaError, pickerFormats, safeFilename, type MediaKind } from './mediaFormats'
 import type { MediaDraft, MediaInput } from './mediaProtocol'
 import type { MediaTransfer } from './mediaTransfer'
 import { assetLabels, beginDraft, validText, type Draft } from './memories'
+import { OriginalPlayer } from './OriginalPlayer'
 import { recordingFormat, useAudioRecorder } from './useAudioRecorder'
 
 type Selection = { draft: MediaDraft, input: MediaInput }
@@ -20,8 +21,8 @@ function Preview({ input }: { input: MediaInput }) {
   if (failed) return <p role="status">This browser cannot preview the file. You can still send the original.</p>
   const fail = () => setFailed(true)
   if (input.kind === 'image') return <img className="capture-preview" src={url} alt="Selected photo preview" onError={fail}/>
-  if (input.kind === 'video') return <video className="capture-preview" src={url} controls playsInline preload="metadata" aria-label="Video preview" onError={fail}/>
-  return <audio className="capture-preview" src={url} controls preload="metadata" aria-label="Audio preview" onError={fail}/>
+  return <OriginalPlayer kind={input.kind} className="capture-preview" src={url}
+    label={input.kind === 'video' ? 'Video preview' : 'Audio preview'} onError={fail}/>
 }
 
 export function MediaComposer({ visible, active, transfer }: { visible: boolean, active: () => boolean, transfer: MediaTransfer }) {
@@ -32,10 +33,11 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
   const [feedback, setFeedback] = useState('')
   const locked = useRef(false)
   const alive = useRef(false)
+  const target = useRef<HTMLDivElement>(null)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
   const canStage = isSecureContext && !!globalThis.crypto?.subtle && !!navigator.locks && !!globalThis.indexedDB
 
-  async function select(kind: MediaKind, blob: Blob, name: string, identity: Draft, recording = false, notice = '') {
+  async function select(kind: MediaKind, blob: Blob, name: string, identity: Draft, source?: 'recording' | 'paste' | 'drop', notice = '') {
     if (locked.current || !active()) return
     locked.current = true
     setBusy(true)
@@ -44,13 +46,15 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
     try {
       const { mime, extension } = await inspectMedia(kind, blob)
       if (!alive.current || !active()) return
-      const input = { id: crypto.randomUUID(), kind, filename: safeFilename(name) ? name : `${recording ? 'recording' : kind}.${extension}`, mime, blob }
-      const draft: MediaDraft = recording ? { ...identity, capture_method: 'audio_recording', original_audio_asset_id: input.id }
+      const prefix = source === 'paste' ? 'screenshot' : source === 'recording' ? 'recording' : kind
+      const input = { id: crypto.randomUUID(), kind, filename: safeFilename(name) ? name : `${prefix}.${extension}`, mime, blob }
+      const draft: MediaDraft = source === 'recording' ? { ...identity, capture_method: 'audio_recording', original_audio_asset_id: input.id }
         : { ...identity, capture_method: 'media_import' }
       setSelection({ draft, input })
       setFeedback(notice)
     } catch (cause) {
       if (alive.current && active()) setError(cause instanceof LocalMediaError ? cause.message : 'The browser could not read this file. Choose it again or try another file.')
+      if (source === 'drop' || source === 'paste') target.current?.focus()
     } finally {
       locked.current = false
       if (alive.current) setBusy(false)
@@ -59,7 +63,13 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
 
   const recorderAvailable = canStage && !!recordingFormat()
   const recorder = useAudioRecorder(visible && recorderAvailable, active,
-    (identity, blob, notice) => { void select('audio', blob, '', identity, true, notice) }, setError)
+    (identity, blob, notice) => { void select('audio', blob, '', identity, 'recording', notice) }, setError)
+
+  function rejectInput(message: string) {
+    setFeedback('')
+    setError(message)
+    target.current?.focus()
+  }
 
   function picker(kind: MediaKind, label: string, camera = false) {
     return <label className="file-picker control outlined">{label}
@@ -98,6 +108,44 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
   return <form className="panel composer media-composer" onSubmit={send}>
     {!canStage && <p role="alert">Media saving needs HTTPS or localhost and a browser that supports local media storage. You can still use Text or Dictation.</p>}
     {!selection && recorder.state === 'idle' && <>
+      {canStage && <div className="capture-target" tabIndex={0} role="group" aria-label="Paste or drop an attachment" aria-describedby="capture-target-hint"
+        aria-busy={busy} ref={target} onPaste={event => {
+          if (event.target !== event.currentTarget || locked.current) return
+          const data = event.clipboardData
+          const items = Array.from(data.items)
+          const files = data.files.length ? Array.from(data.files) : items.flatMap(item => {
+            const file = item.kind === 'file' ? item.getAsFile() : null
+            return file ? [file] : []
+          })
+          if (!files.length) { rejectInput('No image to paste. Use a text field for text, or choose a file.'); return }
+          event.preventDefault()
+          if (files.length !== 1 || items.some(item => item.kind === 'string')) {
+            rejectInput('Paste one image by itself. You can add text in the note field.'); return
+          }
+          const file = files[0]
+          void select('image', file, /^image\.[a-z]+$/i.test(file.name) ? '' : file.name, beginDraft(), 'paste')
+        }} onDragOver={event => {
+          if (event.dataTransfer.types.includes('Files')) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = locked.current ? 'none' : 'copy'
+          }
+        }} onDrop={event => {
+          const data = event.dataTransfer
+          if (!data.types.includes('Files') && !data.files.length) return
+          event.preventDefault()
+          if (locked.current) return
+          if (Array.from(data.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+            rejectInput('Choose a file. Folders are outside attachment capture.'); return
+          }
+          if (data.files.length !== 1) { rejectInput('Drop one photo, audio or video file at a time.'); return }
+          const file = data.files[0]
+          const kind = droppedMediaKind(file)
+          if (!kind) { rejectInput('Use a supported photo, audio or video. If the file type is unclear, use its file picker.'); return }
+          void select(kind, file, file.name, beginDraft(), 'drop')
+        }}>
+        <strong>Paste an image or drop a file</strong>
+        <p id="capture-target-hint">Focus here to paste one image. Drop one photo, audio or video, or choose a file below.</p>
+      </div>}
       <div className="capture-tools" role="group" aria-label="Choose an attachment">
         {picker('image', 'Choose photo')}{picker('video', 'Choose video')}{picker('audio', 'Choose audio')}
         {picker('image', 'Take photo', true)}{picker('video', 'Capture video', true)}

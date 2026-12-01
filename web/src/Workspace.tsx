@@ -10,6 +10,7 @@ import { readSession, type Session } from './session'
 import { CopyText, EntryDetail, JournalCards, LocalEntry, QuarantineEntry } from './Timeline'
 import { useJournal } from './useJournal'
 import { useMediaDelivery } from './useMediaDelivery'
+import { usePlaybackAccess } from './usePlaybackAccess'
 import { useQueue } from './useQueue'
 
 type Props = { route: Route, session: Session, online: boolean, expire: () => void, signOut: () => void, shellMessage: string }
@@ -21,6 +22,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   const [confirmSignOut, setConfirmSignOut] = useState(false)
   const heading = useRef<HTMLHeadingElement>(null)
   const active = useCallback(() => readSession()?.generation === session.generation, [session])
+  const playback = usePlaybackAccess(session, active, expire)
   const journal = useJournal(route, session, online, active, expire)
   const fail = useCallback((cause: unknown) => {
     if (!active()) return
@@ -114,7 +116,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       </div>}
       {items.length > 0 && <>
         {dayText && <div className="day-actions"><CopyText text={dayText} label="Copy day"/></div>}
-        <JournalCards items={items} zone={zone}/>
+        <JournalCards items={items} zone={zone} access={playback}/>
       </>}
     </section>}
 
@@ -128,7 +130,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       {online && status === 'error' && <p role="alert">Could not load this entry.{entry ? ' Showing the last loaded copy.' : ' Select Refresh to try again.'}</p>}
       {online && status === 'missing' && !detail && <p role="status">This entry is no longer in your journal.</p>}
       {entryError && <p role="alert">{entryError}</p>}
-      {detail && <EntryDetail key={route.id} item={detail} zone={zone} canDelete={online && status === 'ready'} remove={remove} onError={cause => {
+      {detail && <EntryDetail key={route.id} item={detail} zone={zone} access={playback} canDelete={online && status === 'ready'} remove={remove} onError={cause => {
         if (!active()) return
         if (requiresLogin(cause)) expire()
         else { setEntryError(errorMessage(cause)); refresh() }
