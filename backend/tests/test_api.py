@@ -266,7 +266,7 @@ class ApiTest(unittest.TestCase):
             self.assertCountEqual(db.execute("SELECT id FROM deleted_captures").fetchall(),
                                   [(item["id"],), (early_delete["id"],)])
             self.assertEqual(db.execute("SELECT id FROM captures").fetchall(), [(survivor["id"],)])
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
 
     def test_invalid_fields_and_oversized_requests(self) -> None:
         item = capture()
@@ -511,6 +511,16 @@ class ApiTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Unexpected Daymote SP1"):
             self.storage.initialize(migrate_sp1=True)
         self.assertTrue(before == self.db_path.read_bytes())
+
+    def test_journal_zone_is_configured_and_invalid_zone_fails_before_initialization(self) -> None:
+        with patch.dict(os.environ, {"DAYMOTE_JOURNAL_ZONE": "Invalid/Daymote"}):
+            with self.assertRaisesRegex(ValueError, "valid IANA"), TestClient(app):
+                self.fail("An invalid journal zone must prevent startup")
+        self.assertFalse(self.db_path.exists())
+        with patch.dict(os.environ, {"DAYMOTE_JOURNAL_ZONE": "America/New_York"}), TestClient(app) as client:
+            self.assertEqual(app.state.memories.journal_zone.key, "America/New_York")
+            self.assertEqual(client.get("/health").status_code, 200)
+            self.assertEqual(client.get("/api/v1/memories").status_code, 404)
 
     def test_lan_provisioning_requires_explicit_private_debug_and_uses_disposable_data(self) -> None:
         for args in (["--lan-debug", "192.168.56.7"],

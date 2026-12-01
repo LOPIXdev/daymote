@@ -25,6 +25,7 @@ npm.cmd --prefix web ci
 ```
 
 - `DAYMOTE_DB_PATH` defaults to `./data/daymote.sqlite3` relative to the API process. Use dedicated private storage for each Daymote environment. For isolated checks use a fresh temporary absolute path.
+- `DAYMOTE_JOURNAL_ZONE` defaults to `Europe/Istanbul`. Use a valid IANA zone name. Python uses `zoneinfo` with pinned `tzdata` as fallback on Windows. The SQLite migration and journal rules are in the [memory contract](memory-contract.md).
 - `DAYMOTE_SECURE_COOKIE` defaults to `true` and requires an explicit HTTPS `DAYMOTE_WEB_ORIGIN`. For disposable loopback HTTP, set it to `false` and use the exact web address from the table. The development origin is the default in that mode. Set the exact preview origin for preview use.
 - From the repository root, start the configured API with `.\.venv\Scripts\python.exe -m backend.run`. Start Vite with `npm.cmd --prefix web run dev`. For the production build use `npm.cmd --prefix web run build`, followed by `npm.cmd --prefix web run preview`.
 - The explicit `backend.run --lan-debug <private-IPv4> --lan-provision <phone|capture>` mode listens on port `18470`, issues one disposable token and uses temporary SQLite. Only debug Android manifests allow cleartext. Release Android provisioning requires HTTPS. Normal API startup binds to loopback.

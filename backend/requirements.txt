@@ -1,6 +1,7 @@
 # Direct dependencies
 fastapi==0.165.0
 httpx2==2.16.2
+tzdata==2026.6
 uvicorn==0.54.0
 
 # Resolved transitive dependencies for Python 3.12

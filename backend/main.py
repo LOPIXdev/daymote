@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -15,6 +16,8 @@ from starlette.concurrency import run_in_threadpool
 from backend.auth import (
     API_PREFIX, Permission, Principal, Settings, login, logout, require_access, require_origin, verify_device,
 )
+from backend.memory import DEFAULT_JOURNAL_ZONE
+from backend.memory_storage import MemoryStore
 from backend.storage import Storage, utc_stamp
 
 MAX_REQUEST_BYTES = 256 * 1024
@@ -82,10 +85,12 @@ class LoginBody(BaseModel):
 async def lifespan(application: FastAPI):
     settings = Settings.from_environment()
     storage = Storage(settings.db_path)
+    memories = MemoryStore(storage, os.environ.get("DAYMOTE_JOURNAL_ZONE", DEFAULT_JOURNAL_ZONE))
     storage.initialize()
     storage.activate_session_key(settings.session_key_id())
     application.state.settings = settings
     application.state.storage = storage
+    application.state.memories = memories
     yield
 
 

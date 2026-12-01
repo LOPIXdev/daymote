@@ -6,6 +6,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from backend.memory_schema import TABLES as MEMORY_TABLES
+from backend.memory_schema import VERSION as SCHEMA_VERSION
+from backend.memory_schema import create_memory_schema
+
+BRIDGE_COLUMNS = {
+    "owner": ("singleton", "id", "session_key_id"),
+    "captures": ("owner_id", "id", "raw_text", "text", "captured_at", "received_at", "source", "input_type", "create_hash"),
+    "deleted_captures": ("owner_id", "id"),
+    "sessions": ("token_hash", "owner_id", "expires_at"),
+    "devices": ("id", "owner_id", "role", "token_hash", "expires_at", "revoked_at"),
+}
+
 
 def utc_stamp(value: datetime) -> str:
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
@@ -32,30 +44,38 @@ class Storage:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection(write=True) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 2:
-                self._owner_id(db)
-                return
             if version == 1 and not migrate_sp1:
                 raise RuntimeError("Explicit migrate-sp1 is required for isolated Daymote SP1 databases.")
-            if version not in (0, 1):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise RuntimeError("Unsupported Daymote database schema version.")
             # A schema version alone cannot establish provenance. Require an explicit
             # migration and accept only the expected baseline table/column layout.
             objects = {(row["type"], row["name"]) for row in db.execute(
                 "SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
             )}
+            if version == SCHEMA_VERSION:
+                if not (MEMORY_TABLES | BRIDGE_COLUMNS.keys()) <= {name for kind, name in objects if kind == "table"}:
+                    raise RuntimeError("Incomplete Daymote database schema.")
+                self._owner_id(db)
+                return
+            if version == 2:
+                expected_objects = {("table", table) for table in BRIDGE_COLUMNS} | {("index", "captures_by_owner")}
+                if objects != expected_objects or not has_columns(db, BRIDGE_COLUMNS):
+                    raise RuntimeError("Unexpected Daymote SP2.1 database layout.")
+                self._owner_id(db)
+                if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise RuntimeError("Invalid ownership references in Daymote SP2.1 database.")
+                create_memory_schema(db)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                return
             if version == 1:
                 expected = {
                     "captures": ("id", "raw_text", "text", "captured_at", "received_at", "source", "input_type", "create_hash"),
                     "deleted_captures": ("id",),
                     "sessions": ("token_hash", "expires_at"),
                 }
-                layout = {
-                    table: tuple(column["name"] for column in db.execute(f"PRAGMA table_info({table})"))
-                    for table in expected
-                }
                 expected_objects = {("table", table) for table in expected} | {("index", "captures_order")}
-                if objects != expected_objects or layout != expected:
+                if objects != expected_objects or not has_columns(db, expected):
                     raise RuntimeError("Unexpected Daymote SP1 database layout.")
                 db.execute("ALTER TABLE captures RENAME TO sp1_captures")
                 db.execute("ALTER TABLE deleted_captures RENAME TO sp1_deleted_captures")
@@ -115,7 +135,8 @@ class Storage:
                 db.execute("INSERT INTO deleted_captures SELECT ?, id FROM sp1_deleted_captures", (owner_id,))
                 db.execute("DROP TABLE sp1_captures")
                 db.execute("DROP TABLE sp1_deleted_captures")
-            db.execute("PRAGMA user_version = 2")
+            create_memory_schema(db)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
     def _owner_id(db: sqlite3.Connection) -> str:
@@ -232,3 +253,10 @@ def public_capture(row: sqlite3.Row) -> dict[str, str]:
     record = dict(row)
     del record["owner_id"], record["create_hash"]
     return record
+
+
+def has_columns(db: sqlite3.Connection, expected: dict[str, tuple[str, ...]]) -> bool:
+    return all(
+        tuple(column["name"] for column in db.execute(f"PRAGMA table_info({table})")) == columns
+        for table, columns in expected.items()
+    )

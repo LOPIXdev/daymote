@@ -8,12 +8,16 @@ from pathlib import Path
 def copy_database(source: Path, destination: Path) -> None:
     source_uri = source.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(source_uri, uri=True)) as original:
+        original.execute("PRAGMA foreign_keys = ON")
         os.close(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         try:
             with closing(sqlite3.connect(destination)) as copy:
+                copy.execute("PRAGMA foreign_keys = ON")
                 original.backup(copy)
                 if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                     raise RuntimeError("SQLite integrity check failed.")
+                if copy.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise RuntimeError("SQLite foreign key check failed.")
         except BaseException:
             destination.unlink()
             raise

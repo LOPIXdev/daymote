@@ -1,0 +1,126 @@
+"""Schema version 3 adds the memory domain alongside the capture bridge."""
+
+import sqlite3
+
+VERSION = 3
+TABLES = {"memories", "memory_assets", "memory_revisions", "deleted_memories"}
+
+
+def create_memory_schema(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE memories (
+            owner_id TEXT NOT NULL REFERENCES owner(id),
+            id TEXT NOT NULL,
+            capture_method TEXT NOT NULL CHECK (capture_method IN ('text', 'dictation', 'media_import', 'audio_recording')),
+            source TEXT NOT NULL CHECK (source IN ('web', 'android', 'wear', 'ios_shortcut', 'windows')),
+            captured_at TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            capture_offset_minutes INTEGER CHECK (capture_offset_minutes BETWEEN -1439 AND 1439),
+            capture_zone TEXT,
+            original_text TEXT CHECK (length(CAST(original_text AS BLOB)) > 0),
+            original_transcript TEXT CHECK (length(CAST(original_transcript AS BLOB)) > 0),
+            transcript_segments TEXT NOT NULL CHECK (json_valid(transcript_segments) AND json_type(transcript_segments) = 'array'),
+            original_note TEXT CHECK (length(CAST(original_note AS BLOB)) > 0),
+            create_hash BLOB NOT NULL CHECK (length(create_hash) = 32),
+            state TEXT NOT NULL CHECK (state IN ('pending', 'ready')),
+            version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0),
+            PRIMARY KEY (owner_id, id),
+            CHECK (capture_method <> 'text' OR original_text IS NOT NULL),
+            CHECK (capture_method <> 'dictation' OR original_transcript IS NOT NULL),
+            CHECK (state = 'ready' OR version = 0)
+        ) STRICT
+        """)
+    db.execute("CREATE INDEX ready_memories_by_day ON memories (owner_id, captured_at, id) WHERE state = 'ready'")
+    db.execute("""
+        CREATE TABLE memory_assets (
+            owner_id TEXT NOT NULL,
+            memory_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('image', 'audio', 'video')),
+            display_filename TEXT NOT NULL CHECK (length(display_filename) BETWEEN 1 AND 255),
+            mime_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+            sha256 TEXT NOT NULL CHECK (length(sha256) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+            media_timestamp TEXT,
+            original_audio INTEGER NOT NULL CHECK (original_audio IN (0, 1)),
+            storage_key TEXT NOT NULL UNIQUE CHECK (length(storage_key) = 32 AND storage_key NOT GLOB '*[^0-9a-f]*'),
+            state TEXT NOT NULL CHECK (state IN ('pending', 'ready')),
+            PRIMARY KEY (owner_id, id),
+            FOREIGN KEY (owner_id, memory_id) REFERENCES memories(owner_id, id) ON DELETE CASCADE,
+            CHECK (original_audio = 0 OR kind = 'audio')
+        ) STRICT
+        """)
+    db.execute("CREATE INDEX memory_assets_by_parent ON memory_assets (owner_id, memory_id, id)")
+    db.execute("CREATE UNIQUE INDEX memory_original_audio ON memory_assets (owner_id, memory_id) WHERE original_audio = 1")
+    db.execute("""
+        CREATE TABLE memory_revisions (
+            owner_id TEXT NOT NULL,
+            memory_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('manual', 'ai_proposal', 'accepted')),
+            provenance TEXT NOT NULL,
+            input_version INTEGER NOT NULL CHECK (input_version >= 0),
+            source_revision_id TEXT,
+            proposal_id TEXT,
+            result_version INTEGER,
+            created_at TEXT NOT NULL,
+            text TEXT CHECK (length(CAST(text AS BLOB)) > 0),
+            note TEXT CHECK (length(CAST(note AS BLOB)) > 0),
+            PRIMARY KEY (owner_id, memory_id, id),
+            UNIQUE (owner_id, memory_id, result_version),
+            FOREIGN KEY (owner_id, memory_id) REFERENCES memories(owner_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (owner_id, memory_id, source_revision_id) REFERENCES memory_revisions(owner_id, memory_id, id),
+            FOREIGN KEY (owner_id, memory_id, proposal_id) REFERENCES memory_revisions(owner_id, memory_id, id),
+            CHECK (text IS NOT NULL OR note IS NOT NULL),
+            CHECK ((input_version = 0 AND source_revision_id IS NULL)
+                OR (input_version > 0 AND source_revision_id IS NOT NULL)),
+            CHECK ((kind = 'accepted' AND proposal_id IS NOT NULL)
+                OR (kind <> 'accepted' AND proposal_id IS NULL)),
+            CHECK ((kind = 'ai_proposal' AND result_version IS NULL)
+                OR (kind <> 'ai_proposal' AND result_version IS NOT NULL AND result_version = input_version + 1))
+        ) STRICT
+        """)
+    db.execute("""
+        CREATE TABLE deleted_memories (
+            owner_id TEXT NOT NULL REFERENCES owner(id),
+            id TEXT NOT NULL,
+            PRIMARY KEY (owner_id, id)
+        ) STRICT
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_tombstone_guard BEFORE INSERT ON memories
+        WHEN EXISTS (SELECT 1 FROM deleted_memories WHERE owner_id = NEW.owner_id AND id = NEW.id)
+        BEGIN SELECT RAISE(ABORT, 'Memory identifier is tombstoned'); END
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_media_starts_pending BEFORE INSERT ON memories
+        WHEN NEW.capture_method IN ('media_import', 'audio_recording') AND NEW.state <> 'pending'
+        BEGIN SELECT RAISE(ABORT, 'Media memory must start pending'); END
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_ready_requires_manifest BEFORE UPDATE OF state ON memories
+        WHEN OLD.state = 'pending' AND NEW.state = 'ready' AND (
+            NOT EXISTS (SELECT 1 FROM memory_assets WHERE owner_id = NEW.owner_id AND memory_id = NEW.id)
+            OR EXISTS (SELECT 1 FROM memory_assets WHERE owner_id = NEW.owner_id AND memory_id = NEW.id AND state = 'pending')
+            OR (NEW.capture_method = 'audio_recording' AND NOT EXISTS (
+                SELECT 1 FROM memory_assets WHERE owner_id = NEW.owner_id AND memory_id = NEW.id AND original_audio = 1
+            ))
+        )
+        BEGIN SELECT RAISE(ABORT, 'Memory requires a verified attachment manifest'); END
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_original_immutable BEFORE UPDATE OF
+            owner_id, id, capture_method, source, captured_at, received_at, capture_offset_minutes,
+            capture_zone, original_text, original_transcript, transcript_segments, original_note, create_hash ON memories
+        BEGIN SELECT RAISE(ABORT, 'Original memory is immutable'); END
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_asset_manifest_immutable BEFORE UPDATE OF
+            owner_id, memory_id, id, kind, display_filename, mime_type, size_bytes,
+            sha256, media_timestamp, original_audio, storage_key ON memory_assets
+        BEGIN SELECT RAISE(ABORT, 'Original attachment manifest is immutable'); END
+        """)
+    db.execute("""
+        CREATE TRIGGER memory_revision_immutable BEFORE UPDATE ON memory_revisions
+        BEGIN SELECT RAISE(ABORT, 'Memory revision is immutable'); END
+        """)
