@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.lopix.daymote.core.MediaKind
 import dev.lopix.daymote.core.MemoryRecord
 import java.time.LocalDate
 import java.time.ZoneId
@@ -52,7 +53,8 @@ internal fun TodayPane(
     val zone = workspace.zone
     val records = workspace.records
     val pending = workspace.pending
-    val entries = remember(day, zone, records, pending) { timelineEntries(day, zone, records.orEmpty(), pending) }
+    val media = workspace.media?.snapshot?.jobs.orEmpty()
+    val entries = remember(day, zone, records, pending, media) { timelineEntries(day, zone, records.orEmpty(), pending, media) }
     val record = (entries.firstOrNull { it.id == selected } as? TimelineEntry.Saved)?.record
     if (record != null) {
         EntryDetail(workspace, record, onBack = { workspace.cancelEdit(); select(null) }, copy)
@@ -63,6 +65,7 @@ internal fun TodayPane(
         item { DayNavigation(day, workspace.isToday, workspace) }
         item { JournalStatus(workspace, onConnect) }
         workspace.queueStatus?.let { status -> item { StatusText(status, error = status.startsWith("Could not")) } }
+        workspace.journalNotice?.let { notice -> item { StatusText(notice) } }
         if (records != null && entries.isEmpty() && !workspace.journalLoading && workspace.journalProblem == null) {
             item { Text("No entries for this day.") }
         }
@@ -72,6 +75,12 @@ internal fun TodayPane(
         items(entries, key = { it.id.toString() }) { entry ->
             when (entry) {
                 is TimelineEntry.Pending -> PendingEntryPanel(workspace, entry.queued, copy)
+                is TimelineEntry.PendingMedia -> EntryPanel {
+                    Text("Android · Media · ${displayTime(entry.capturedAt, zone)}",
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Saved on this phone · ${mediaStateLabel(entry.job.state)}")
+                    StatusText("The server copy appears here after upload. Manage this item from Capture.")
+                }
                 is TimelineEntry.Saved -> SavedEntryCard(entry.record, zone) { select(entry.id) }
             }
         }
@@ -137,6 +146,7 @@ private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, onClick: () -> Un
 private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack: () -> Unit, copy: (String) -> Unit) {
     val edit = workspace.edit?.takeIf { it.id == record.id }
     var copied by remember(record.id) { mutableStateOf<String?>(null) }
+    var confirmDelete by remember(record.id) { mutableStateOf(false) }
     val canEdit = !workspace.busy && !workspace.journalLoading && workspace.journalProblem == null
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -161,6 +171,7 @@ private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack
                 EntryText(if (record.originalTranscript != null) "Original transcript" else "Original text", record.original)
             }
             record.currentNote?.let { EntryText("Note", it) }
+            if (record.assets.isNotEmpty()) RecordAttachments(workspace, record)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (edit == null && record.displayText.isNotEmpty()) {
                     OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = canEdit) { Text("Edit display text") }
@@ -178,6 +189,33 @@ private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack
             copied?.let { StatusText(it) }
             workspace.editError?.let { StatusText(it, error = true) }
         }
+        if (edit == null) {
+            OutlinedButton(onClick = { confirmDelete = true }, enabled = canEdit) { Text("Delete entry") }
+        }
+        workspace.deleteError?.let { StatusText(it, error = true) }
+    }
+    if (confirmDelete) ConfirmAction("Delete this entry?",
+        "This removes the entry and its photos, audio and video from Daymote on every device. It cannot be undone.",
+        "Delete entry", onDismiss = { confirmDelete = false },
+        onConfirm = { confirmDelete = false; workspace.deleteRecord(record, onBack) })
+}
+
+/** Server copies, read through authorized range requests. Nothing loads or plays until the entry is open. */
+@Composable
+private fun RecordAttachments(workspace: MobileWorkspace, record: MemoryRecord) {
+    SectionTitle("Attachments")
+    StatusText("Stored in Daymote. Media is read privately for this connection and not saved on this phone.")
+    record.assets.forEach { asset ->
+        val key = Triple(workspace.connectionVersion, record.id, asset.id)
+        Text("${asset.kind.name.lowercase().replaceFirstChar { it.uppercase() }} · ${asset.mimeType} · " +
+            "${(asset.sizeBytes + 1023) / 1024} KiB", style = MaterialTheme.typography.labelMedium)
+        when {
+            asset.mimeType !in asset.kind.mimeTypes -> StatusText("This attachment type cannot be shown on this phone.")
+            asset.kind == MediaKind.IMAGE -> RemoteImage(key, "Photo attachment") { workspace.loadImage(record, asset) }
+            else -> MediaPlayback(PlaybackSource.Remote(key) { workspace.mediaReader(record, asset) },
+                video = asset.kind == MediaKind.VIDEO,
+                noun = if (asset.kind == MediaKind.VIDEO) "video" else if (asset.id == record.originalAudioAssetId) "recording" else "audio")
+        }
     }
 }
 
@@ -187,5 +225,12 @@ private fun RecordMetadata(record: MemoryRecord, zone: ZoneId) {
         style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
-private fun entrySummary(record: MemoryRecord): String =
-    record.displayText.ifEmpty { record.currentNote ?: "Media entry" }
+private fun entrySummary(record: MemoryRecord): String {
+    val attachments = attachmentSummary(record)
+    val text = record.displayText.ifEmpty { record.currentNote.orEmpty() }
+    return when {
+        text.isEmpty() -> attachments ?: "Media entry"
+        attachments == null -> text
+        else -> "$attachments\n$text"
+    }
+}

@@ -49,11 +49,32 @@ class LiveLoopbackTest {
             phone.declareMedia(capture, cancellation)
             phone.uploadMedia(capture.id, asset, original, cancellation)
             phone.finalizeMedia(capture, cancellation)
-            assertEquals(capture.originalNote, phone.get(capture.id).originalNote)
+            val record = phone.get(capture.id)
+            assertEquals(capture.originalNote, record.originalNote)
+            assertEquals(asset.id.takeIf { audio }, record.originalAudioAssetId)
+            // Authorized range reads return exactly the stored original, also split across ranges.
+            val reader = record.assets.single()
+            assertEquals(ReaderMediaAsset(asset.id, kind, filename, type, asset.sizeBytes, "ready"), reader)
+            val bytes = original.readBytes()
+            val middle = (bytes.size / 3).toLong()
+            assertTrue(bytes.copyOfRange(middle.toInt(), middle.toInt() + 17).contentEquals(phone.readMediaRange(capture.id, reader, middle, 17)))
+            val whole = phone.readMediaRange(capture.id, reader, 0, middle.toInt()) +
+                phone.readMediaRange(capture.id, reader, middle, bytes.size)
+            assertTrue(bytes.contentEquals(whole))
+            assertTrue(bytes.contentEquals(phone.readMedia(capture.id, reader, 16 * 1024 * 1024)))
             JsonObject(mapOf("memory_id" to JsonPrimitive(capture.id.toString()),
                 "asset_id" to JsonPrimitive(asset.id.toString()), "fixture" to JsonPrimitive(filename)))
         }
         File(exchange, "phone-media-output.json").writeText(JsonArray(results).toString())
+
+        // The phone's delete grant tombstones a memory; a repeat delete also succeeds and the ID stays deleted.
+        val doomed = CaptureDraft(UUID.randomUUID(), Instant.parse(text("phone_at"))).text(CaptureSource.ANDROID, "Phone delete fixture")
+        phone.create(doomed)
+        phone.delete(doomed.id)
+        phone.delete(doomed.id)
+        assertEquals(404, assertThrows(CaptureApiException::class.java) { phone.get(doomed.id) }.status)
+        assertEquals("memory_deleted", assertThrows(CaptureApiException::class.java) { phone.create(doomed) }.detail)
+        File(exchange, "phone-delete-output.json").writeText(JsonObject(mapOf("memory_id" to JsonPrimitive(doomed.id.toString()))).toString())
     }
 
     @Test

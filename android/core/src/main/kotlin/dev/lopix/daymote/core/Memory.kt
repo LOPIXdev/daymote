@@ -120,6 +120,8 @@ data class MemoryRecord(
     val state: String,
     val version: Long,
     @SerialName("current_revision") val currentRevision: RevisionRecord? = null,
+    @SerialName("original_audio_asset_id") val originalAudioAssetId: UUID? = null,
+    val assets: List<ReaderMediaAsset> = emptyList(),
 ) {
     val original: String get() = originalText ?: originalTranscript.orEmpty()
     val displayText: String get() = currentRevision?.text ?: original

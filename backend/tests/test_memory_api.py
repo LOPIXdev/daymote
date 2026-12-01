@@ -100,6 +100,21 @@ class MemoryApiTest(unittest.TestCase):
             for change in ({"original_text": "Changed"}, {"initial_review": None}, {"initial_review": {"text": "Later edit"}}):
                 self.expect(client.post(API, headers=phone, json={**item, **change}), 409, "memory_id_conflict")
 
+    def test_phone_delete_tombstones_and_capture_only_stays_denied(self):
+        item = payload()
+        path = f"{API}/{item['id']}"
+        with TestClient(app) as client:
+            phone = self.device()
+            capture = self.device("capture")
+            self.expect(client.post(API, json=item, headers=phone), 201)
+            self.expect(client.delete(path, headers=capture), 403, "insufficient_scope")
+            self.expect(client.get(path, headers=phone), 200)
+            self.expect(client.request("DELETE", path, headers=phone, content=b"{}"), 400, "unexpected_request_body")
+            self.expect(client.delete(path, headers=phone), 204)
+            self.expect(client.delete(path, headers=phone), 204)
+            self.expect(client.get(path, headers=phone), 404, "memory_not_found")
+            self.expect(client.post(API, json=item, headers=phone), 409, "memory_deleted")
+
     def test_stale_revision_and_owner_delete_keep_id_tombstoned(self):
         item = payload()
         path = f"{API}/{item['id']}"
@@ -113,7 +128,7 @@ class MemoryApiTest(unittest.TestCase):
             self.assertRegex(revised["created_at"], UTC_WIRE)
             self.expect(client.post(path + "/revisions", headers=phone, json={**draft, "id": str(uuid4())}), 409, "revision_conflict")
             self.expect(client.post(path + "/revisions", headers=phone, json={**draft, "expected_version": 1}), 409, "revision_conflict")
-            self.expect(client.delete(path, headers=phone), 403, "insufficient_scope")
+            self.expect(client.delete(path, headers=self.device("capture")), 403, "insufficient_scope")
             self.expect(client.request("DELETE", path, headers=owner, content=b"{}"), 400, "unexpected_request_body")
             self.expect(client.request("DELETE", path, headers=owner, content=iter((b"x" * 200_000, b"x" * 100_000))),
                         413, "request_too_large")

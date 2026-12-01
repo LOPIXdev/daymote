@@ -30,7 +30,7 @@ class Permission(Enum):
 
 DEVICE_PERMISSIONS = {
     "capture": frozenset({Permission.CREATE}),
-    "phone": frozenset({Permission.CREATE, Permission.READ, Permission.EDIT, Permission.READ_MEDIA}),
+    "phone": frozenset({Permission.CREATE, Permission.READ, Permission.EDIT, Permission.DELETE, Permission.READ_MEDIA}),
 }
 
 

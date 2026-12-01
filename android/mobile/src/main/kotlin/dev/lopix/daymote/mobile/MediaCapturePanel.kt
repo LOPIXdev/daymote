@@ -1,6 +1,5 @@
 package dev.lopix.daymote.mobile
 
-import android.media.MediaPlayer
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,11 +9,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -23,9 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.lopix.daymote.nativecapture.MediaFailure
 import dev.lopix.daymote.nativecapture.MediaProgress
 import dev.lopix.daymote.nativecapture.MediaState
@@ -41,7 +37,7 @@ import kotlinx.coroutines.withContext
 internal fun MediaCapturePanel(
     capture: MediaCapture,
     medium: CaptureMedium,
-    start: (CaptureMedium) -> Unit,
+    start: (CaptureMedium, Boolean) -> Unit,
     keepMode: () -> Unit,
 ) {
     EntryPanel {
@@ -52,10 +48,29 @@ internal fun MediaCapturePanel(
                 TextButton(onClick = capture::cancel, enabled = !capture.busy) { Text("Cancel capture") }
             }
             draft == null -> {
-                Button(onClick = { start(medium) }, enabled = capture.connected && !capture.busy) {
-                    Text(if (medium == CaptureMedium.PHOTO) "Take photo" else "Start recording")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { start(medium, false) }, enabled = capture.connected && !capture.busy) {
+                        Text(when (medium) {
+                            CaptureMedium.PHOTO -> "Take photo"
+                            CaptureMedium.VIDEO -> "Record video"
+                            CaptureMedium.AUDIO -> "Start recording"
+                        })
+                    }
+                    OutlinedButton(onClick = { start(medium, true) }, enabled = capture.connected && !capture.busy) {
+                        Text(if (medium == CaptureMedium.AUDIO) "Choose audio file" else "Choose ${medium.label.lowercase()}")
+                    }
+                }
+                if (medium == CaptureMedium.VIDEO) {
+                    StatusText("The camera app records and stops the video. Daymote asks for about " +
+                        "${CaptureVideoContract.VIDEO_DURATION_HINT_SECONDS} seconds and accepts up to " +
+                        "${medium.kind.maxBytes / (1024 * 1024)} MiB.")
                 }
                 if (!capture.connected) StatusText("Set up Connection to save captures.")
+            }
+            draft.phase == MediaPhase.IMPORTING -> {
+                StatusText("Copying the selected ${medium.label.lowercase()} to private storage…")
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton(onClick = capture::cancel) { Text("Cancel import") }
             }
             capture.busy -> StatusText("Working on this capture…")
             draft.phase == MediaPhase.RECORDING -> {
@@ -66,9 +81,13 @@ internal fun MediaCapturePanel(
                 }
             }
             draft.phase == MediaPhase.REVIEW -> {
+                StatusText("Preview of the copy saved on this phone. Nothing is sent until you choose Send.")
                 capture.file?.let { file ->
-                    if (draft.medium == CaptureMedium.PHOTO) PhotoPreview(file)
-                    else AudioPreview(file)
+                    when (draft.medium) {
+                        CaptureMedium.PHOTO -> PhotoPreview(file)
+                        CaptureMedium.VIDEO -> MediaPlayback(PlaybackSource.Local(file), video = true, noun = "video")
+                        CaptureMedium.AUDIO -> MediaPlayback(PlaybackSource.Local(file), video = false, noun = "recording")
+                    }
                 }
                 val invalid = capture.note.isNotBlank() && !validText(capture.note)
                 OutlinedTextField(capture.note, capture::changeNote, Modifier.fillMaxWidth(),
@@ -78,18 +97,22 @@ internal fun MediaCapturePanel(
                     Button(onClick = capture::send, enabled = !invalid) {
                         Text(if (draft.sendNote == null) "Send" else "Retry Send")
                     }
-                    if (draft.medium == CaptureMedium.PHOTO && draft.sendNote == null) {
+                    if (draft.sendNote == null && (draft.imported || draft.medium != CaptureMedium.AUDIO)) {
                         TextButton(onClick = {
                             capture.cancel()
                             keepMode()
-                            start(CaptureMedium.PHOTO)
-                        }) { Text("Retake") }
+                            start(draft.medium, draft.imported)
+                        }) { Text(if (draft.imported) "Choose another" else "Retake") }
                     }
                     TextButton(onClick = { keepMode(); capture.cancel() }) { Text("Cancel capture") }
                 }
             }
             else -> {
-                StatusText(if (draft.phase == MediaPhase.CAMERA) "Waiting for the camera result…" else "Waiting for microphone access…")
+                StatusText(when (draft.phase) {
+                    MediaPhase.CAMERA -> "Waiting for the camera result…"
+                    MediaPhase.PICKER -> "Waiting for a selected file…"
+                    else -> "Waiting for microphone access…"
+                })
                 TextButton(onClick = capture::cancel) { Text("Cancel capture") }
             }
         }
@@ -122,46 +145,6 @@ private fun PhotoPreview(file: File) {
     if (failed) StatusText("The photo preview is unavailable.")
 }
 
-@Composable
-private fun AudioPreview(file: File) {
-    var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
-    var failed by remember(file) { mutableStateOf(false) }
-    fun stop() {
-        player?.release()
-        player = null
-    }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(file, lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) stop() }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer); stop() }
-    }
-    TextButton(onClick = {
-        if (player != null) stop()
-        else {
-            val next = MediaPlayer()
-            player = next
-            failed = false
-            try {
-                next.setDataSource(file.absolutePath)
-                next.setOnPreparedListener {
-                    if (player === next && runCatching { next.start() }.isFailure) {
-                        stop()
-                        failed = true
-                    }
-                }
-                next.setOnCompletionListener { if (player === next) stop() }
-                next.setOnErrorListener { _, _, _ ->
-                    if (player === next) { stop(); failed = true }
-                    true
-                }
-                next.prepareAsync()
-            } catch (_: Exception) { stop(); failed = true }
-        }
-    }) { Text(if (player == null) "Play recording" else "Stop playback") }
-    if (failed) StatusText("Could not play this recording.", error = true)
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MediaQueuePanel(capture: MediaCapture, zone: ZoneId) {
@@ -175,17 +158,7 @@ internal fun MediaQueuePanel(capture: MediaCapture, zone: ZoneId) {
         snapshot.jobs.forEach { job ->
             EntryPanel {
                 Text(displayTime(job.capturedAt, zone))
-                val label = when (job.state) {
-                    MediaState.PENDING -> "Pending"
-                    MediaState.UPLOADING -> "Uploading"
-                    MediaState.UPLOADED -> "Verifying upload"
-                    MediaState.RETRYABLE -> "Retry available"
-                    MediaState.BLOCKED -> "Blocked"
-                    MediaState.AUTH_PAUSED -> "Connection needs attention"
-                    MediaState.CANCELLED -> "Upload paused"
-                    MediaState.SYNCED -> "Synced"
-                }
-                StatusText(label)
+                StatusText(mediaStateLabel(job.state))
                 job.failure?.let { failure ->
                     Text(when (failure) {
                         MediaFailure.ACCESS -> "Update the phone token, then retry."

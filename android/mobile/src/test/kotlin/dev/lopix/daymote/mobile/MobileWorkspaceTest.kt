@@ -690,6 +690,115 @@ class MobileWorkspaceTest {
         }
     }
 
+    @Test
+    fun `confirmed delete removes the entry only after the server confirms and failures keep it`() = runTest {
+        exercise { model, server, _ ->
+            server.enqueue(response(200, page(record())))
+            model.openJournal()
+            advanceUntilIdle()
+            val entry = checkNotNull(model.records).single()
+            server.enqueue(disconnect())
+            var closed = 0
+            model.deleteRecord(entry) { closed++ }
+            advanceUntilIdle()
+            assertEquals(entry, model.records?.single())
+            assertEquals(0, closed)
+            assertTrue(model.deleteError.orEmpty().startsWith("Could not confirm the deletion"))
+            server.takeRequest()
+
+            server.enqueue(response(204))
+            model.deleteRecord(entry) { closed++ }
+            advanceUntilIdle()
+            val request = server.takeRequest()
+            assertEquals("DELETE", request.method)
+            assertEquals("/api/v1/memories/$id", request.path)
+            assertEquals(1, closed)
+            assertTrue(model.records!!.isEmpty())
+            assertNull(model.deleteError)
+            assertEquals("Entry deleted from Daymote.", model.journalNotice)
+        }
+    }
+
+    @Test
+    fun `a denied delete locks the day and an entry outside the loaded day is never deleted`() = runTest {
+        exercise { model, server, _ ->
+            server.enqueue(response(200, page(record())))
+            model.openJournal()
+            advanceUntilIdle()
+            val entry = checkNotNull(model.records).single()
+            model.deleteRecord(entry.copy(id = UUID.randomUUID())) {}
+            advanceUntilIdle()
+            assertEquals(1, server.requestCount)
+            server.enqueue(response(403, """{"detail":"insufficient_scope"}"""))
+            model.deleteRecord(entry) {}
+            advanceUntilIdle()
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+            assertNull(model.records)
+            assertTrue(model.deleteError.orEmpty().contains("denied"))
+        }
+    }
+
+    @Test
+    fun `server media reads use the current connection and stop after it changes`() = runTest {
+        exercise { model, server, _ ->
+            val photoId = UUID.randomUUID()
+            val videoId = UUID.randomUUID()
+            val media = record().replace("\"assets\":[]", "\"assets\":[" +
+                "{\"id\":\"$photoId\",\"kind\":\"image\",\"display_filename\":\"p.png\",\"mime_type\":\"image/png\",\"size_bytes\":4,\"media_timestamp\":null,\"state\":\"ready\"}," +
+                "{\"id\":\"$videoId\",\"kind\":\"video\",\"display_filename\":\"v.mp4\",\"mime_type\":\"video/mp4\",\"size_bytes\":10,\"media_timestamp\":null,\"state\":\"ready\"}]")
+                .replace("\"capture_method\":\"text\"", "\"capture_method\":\"media_import\"")
+            server.enqueue(response(200, page(media)))
+            model.openJournal()
+            advanceUntilIdle()
+            val entry = checkNotNull(model.records).single()
+            server.takeRequest()
+            assertEquals("Photo · Video (2 attachments)", attachmentSummary(entry))
+            val (photo, video) = entry.assets
+
+            server.enqueue(MockResponse().setResponseCode(206).setHeader("Content-Type", "image/png")
+                .setHeader("Content-Range", "bytes 0-3/4").setBody(okio.Buffer().write(byteArrayOf(-119, 80, 78, 71))))
+            assertEquals(4, model.loadImage(entry, photo)?.size)
+            val image = server.takeRequest()
+            assertEquals("bytes=0-3", image.getHeader("Range"))
+            assertEquals("Bearer $token", image.getHeader("Authorization"))
+            assertNull("Only images load as whole photos", model.loadImage(entry, video))
+
+            val reader = checkNotNull(model.mediaReader(entry, video))
+            model.saveConnection(server.url("/api/v1").toString(), foreignToken)
+            server.enqueue(response(200, page()))
+            advanceUntilIdle()
+            val before = server.requestCount
+            assertTrue(runCatching { reader.readAt(0, ByteArray(10), 0, 10) }.exceptionOrNull() is IOException)
+            assertEquals("A replaced connection sends nothing", before, server.requestCount)
+        }
+    }
+
+    @Test
+    fun `an image read denial locks the day`() = runTest {
+        exercise { model, server, _ ->
+            val photoId = UUID.randomUUID()
+            val media = record().replace("\"assets\":[]", "\"assets\":[{\"id\":\"$photoId\",\"kind\":\"image\"," +
+                "\"display_filename\":\"p.png\",\"mime_type\":\"image/png\",\"size_bytes\":4,\"media_timestamp\":null,\"state\":\"ready\"}]")
+            server.enqueue(response(200, page(media)))
+            model.openJournal()
+            advanceUntilIdle()
+            val entry = checkNotNull(model.records).single()
+            server.enqueue(response(401, """{"detail":"unauthorized"}"""))
+            assertNull(model.loadImage(entry, entry.assets.single()))
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+        }
+    }
+
+    @Test
+    fun `local media jobs show as phone-only rows and hide a server copy until acknowledged`() {
+        val zone = ZoneId.of("Europe/Istanbul")
+        val local = MediaProgress(id, captureTime, MediaState.UPLOADING, emptyList())
+        val other = MediaProgress(UUID.randomUUID(), captureTime.plusSeconds(86_400), MediaState.PENDING, emptyList())
+        val entries = timelineEntries(day, zone, listOf(item(id.toString(), captureTime)), emptyList(), listOf(local, other))
+        assertEquals(listOf(TimelineEntry.PendingMedia(local)), entries)
+        assertEquals("Verifying upload", mediaStateLabel(MediaState.UPLOADED))
+    }
+
     /** Media snapshots are keyed by connection scope, as in the shared native queue. */
     private class ScopedMediaOutbox : MediaOutbox {
         private val flows = mutableMapOf<String, MutableStateFlow<MediaSnapshot>>()

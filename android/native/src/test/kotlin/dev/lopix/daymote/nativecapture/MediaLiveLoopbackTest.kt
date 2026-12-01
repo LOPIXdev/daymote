@@ -30,12 +30,12 @@ class MediaLiveLoopbackTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
-    fun `staged phone photo and audio stream, finalize and acknowledge over live HTTP`() {
+    fun `staged phone photo, audio, video and imported audio stream, finalize and acknowledge over live HTTP`() {
         val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
         assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
         val handoff = File(exchange!!, "phone-handoff")
         val drafts = handoff.listFiles().orEmpty().filter(File::isDirectory).sortedBy(File::getName)
-        assertEquals("Run MediaCaptureLiveTest before this test.", 2, drafts.size)
+        assertEquals("Run MediaCaptureLiveTest before this test.", 4, drafts.size)
         val input = Json.parseToJsonElement(File(exchange, "input.json").readText()).jsonObject
         val connection = DeviceConnection(input.getValue("api").jsonPrimitive.content,
             input.getValue("phone_token").jsonPrimitive.content, true)
@@ -61,7 +61,7 @@ class MediaLiveLoopbackTest {
             }
         }
         assertTrue("Every job must be acknowledged: ${queue.jobs.map { it.state to it.failure }}", queue.jobs.isEmpty())
-        assertEquals(2, queue.synced.size)
+        assertEquals(4, queue.synced.size)
         assertTrue("Acknowledged originals must be released", root.walkTopDown().none { it.isFile })
         File(exchange, "native-media-output.json").writeText(JsonArray(queue.synced.map { job ->
             JsonObject(mapOf("memory_id" to JsonPrimitive(job.memory.id.toString()),

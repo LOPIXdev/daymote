@@ -181,6 +181,81 @@ class CaptureApi(private val config: CaptureApiConfig) {
     }
 
     /** Reads every page of one journal day in ascending capture order. */
+    /** Deletes a memory with the delete grant. The server tombstones the ID and removes its originals; a repeat returns 204. */
+    fun delete(id: UUID) {
+        request(memoryUrl(id), "DELETE", setOf(204))
+    }
+
+    /**
+     * Reads one byte range of a ready original with the media-read grant. Redirects are refused, so the bearer value
+     * never reaches another location, and nothing is cached. The reply must be `206` for exactly the requested range of
+     * an original with the record's size and MIME type, and the body is read with that bound.
+     */
+    fun readMediaRange(
+        memoryId: UUID,
+        asset: ReaderMediaAsset,
+        offset: Long,
+        length: Int,
+        cancellation: MediaCancellation? = null,
+    ): ByteArray {
+        require(asset.sizeBytes > 0 && offset in 0 until asset.sizeBytes && length in 1..MAX_RANGE_BYTES)
+        val end = minOf(asset.sizeBytes, offset + length) - 1
+        val expected = (end - offset + 1).toInt()
+        val url = memoryUrl(memoryId).newBuilder().addPathSegment("assets")
+            .addPathSegment(asset.id.toString()).addPathSegment("content").build()
+        val request = Request.Builder().url(url).get()
+            .header("Authorization", "Bearer ${config.deviceToken}")
+            .header("Range", "bytes=$offset-$end")
+            .header("Cache-Control", "no-store")
+            .build()
+        // A range GET is idempotent. One retry covers a pooled connection the network closed while idle; HTTP and
+        // protocol errors are never retried.
+        return try {
+            readRange(request, asset, offset, end, expected, cancellation)
+        } catch (error: IOException) {
+            if (error is CaptureApiException || error is ProtocolException || runCatching { cancellation?.check() }.isFailure) throw error
+            readRange(request, asset, offset, end, expected, cancellation)
+        }
+    }
+
+    private fun readRange(
+        request: Request,
+        asset: ReaderMediaAsset,
+        offset: Long,
+        end: Long,
+        expected: Int,
+        cancellation: MediaCancellation?,
+    ): ByteArray {
+        val call = mediaHttp.newCall(request)
+        call.timeout().timeout(asset.kind.timeoutSeconds, TimeUnit.SECONDS)
+        cancellation?.attach(call)
+        try {
+            call.execute().use { response ->
+                val body = response.body ?: throw ProtocolException("Missing media response.")
+                if (response.code != 206) {
+                    val content = if (body.source().request(256L * 1024 + 1)) "" else body.string()
+                    val error = runCatching { json.decodeFromString<ApiErrorBody>(content) }.getOrNull()
+                    throw CaptureApiException(response.code, error?.detail?.takeIf { it in safeErrorDetails })
+                }
+                if (response.header("Content-Range") != "bytes $offset-$end/${asset.sizeBytes}" ||
+                    response.header("Content-Type")?.substringBefore(';')?.trim() != asset.mimeType
+                ) throw ProtocolException("Unexpected media range response.")
+                val source = body.source()
+                if (source.request(expected + 1L)) throw ProtocolException("Oversized media range response.")
+                if (!source.request(expected.toLong())) throw ProtocolException("Incomplete media range response.")
+                return source.readByteArray(expected.toLong())
+            }
+        } finally {
+            cancellation?.detach(call)
+        }
+    }
+
+    /** Reads a whole original that fits [maxBytes] in one bounded range request, for example a photo to display. */
+    fun readMedia(memoryId: UUID, asset: ReaderMediaAsset, maxBytes: Int, cancellation: MediaCancellation? = null): ByteArray {
+        if (asset.sizeBytes !in 1..minOf(maxBytes, MAX_RANGE_BYTES).toLong()) throw ProtocolException("The original exceeds the display limit.")
+        return readMediaRange(memoryId, asset, 0, asset.sizeBytes.toInt(), cancellation)
+    }
+
     fun listDay(day: LocalDate): List<MemoryRecord> = readJournalDay(day).items
 
     fun readJournalDay(day: LocalDate): JournalDay {
@@ -299,6 +374,7 @@ class CaptureApi(private val config: CaptureApiConfig) {
 
     private companion object {
         const val MAX_DAY_PAGES = 20
+        const val MAX_RANGE_BYTES = 16 * 1024 * 1024
         val json = Json { ignoreUnknownKeys = true }
         val jsonMediaType = "application/json".toMediaType()
         val safeErrorDetails = setOf(
@@ -306,6 +382,7 @@ class CaptureApi(private val config: CaptureApiConfig) {
             "memory_deleted", "revision_conflict", "invalid_request", "invalid_cursor", "media_upload_unavailable",
             "request_too_large", "unsupported_media_type",
             "upload_not_authorized", "upload_in_progress", "upload_superseded", "media_incomplete",
+            "asset_not_found", "original_unavailable",
         )
     }
 }

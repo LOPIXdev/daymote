@@ -323,9 +323,12 @@ class MediaApiTest(MediaApiBase):
             self.put(client, ready, photo, PHOTO, phone)
             self.put(client, pending, audio, AUDIO[:-1] + b"!", phone)
             self.assertEqual(len(self.objects()), 1)
-            self.expect(client.delete(f"{API}/{ready['id']}", headers=phone), 403, "insufficient_scope")
-            for record in (ready, pending):
-                self.expect(client.delete(f"{API}/{record['id']}", headers=owner), 204)
+            _, capture = self.device("capture")
+            self.expect(client.delete(f"{API}/{ready['id']}", headers=capture), 403, "insufficient_scope")
+            self.assertEqual(len(self.objects()), 1)
+            # The phone holds the delete grant; the owner session deletes the other memory.
+            self.expect(client.delete(f"{API}/{ready['id']}", headers=phone), 204)
+            self.expect(client.delete(f"{API}/{pending['id']}", headers=owner), 204)
             self.assertEqual(self.objects(), [])
             self.expect(client.get(content(ready, photo), headers=phone), 404, "asset_not_found")
             self.expect(client.head(content(ready, photo), headers=phone), 404)

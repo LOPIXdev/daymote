@@ -93,8 +93,9 @@ internal data class ReaderMediaDeclaration(
     val assets: List<ReaderMediaAsset>,
 )
 
+/** Attachment metadata in a reader's memory record. Readers never receive digests; the server verifies originals. */
 @Serializable
-internal data class ReaderMediaAsset(
+data class ReaderMediaAsset(
     val id: UUID,
     val kind: MediaKind,
     @SerialName("display_filename") val displayFilename: String,

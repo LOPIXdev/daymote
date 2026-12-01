@@ -363,7 +363,6 @@ class ApiTest(unittest.TestCase):
                         client.get(url, headers=limited),
                         client.post(url + "/revisions", json=revision(0, "denied"), headers=limited),
                         client.delete(url, headers=limited),
-                        client.delete(url, headers=self.device_headers),
                     ):
                         self.assertEqual(response.status_code, 403)
                         self.assertEqual(response.json(), {"detail": "insufficient_scope"})

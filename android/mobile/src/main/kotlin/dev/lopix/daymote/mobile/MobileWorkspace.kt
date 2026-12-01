@@ -10,6 +10,8 @@ import dev.lopix.daymote.core.CaptureApiException
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.DeviceRole
 import dev.lopix.daymote.core.JournalDay
+import dev.lopix.daymote.core.MediaKind
+import dev.lopix.daymote.core.ReaderMediaAsset
 import dev.lopix.daymote.core.MemoryRecord
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
@@ -129,6 +131,12 @@ internal class MobileWorkspace(
         private set
     var edit by mutableStateOf<EntryEdit?>(null)
         private set
+    var deleteError by mutableStateOf<String?>(null)
+        private set
+    var journalNotice by mutableStateOf<String?>(null)
+        private set
+    // Read by player threads; mirrors connectionVersion so a reader from a replaced connection stops sending.
+    @Volatile private var activeConnection = 0L
 
     init {
         media?.onAuthorizationPaused = ::lockJournal
@@ -296,12 +304,15 @@ internal class MobileWorkspace(
         voiceError = null
         offerSystemSpeech = false
         connectionVersion++
+        activeConnection = connectionVersion
         connection = owner
         media?.bind(owner)
         client = owner?.client()
         url = owner?.url
         edit = null
         editError = null
+        deleteError = null
+        journalNotice = null
         revisionAttempt = null
         zone = defaultJournalZone
         selectedDate = null
@@ -356,6 +367,7 @@ internal class MobileWorkspace(
     fun selectToday() = selectDay(null)
 
     private fun selectDay(date: LocalDate?) {
+        journalNotice = null
         selectedDate = date
         clearJournal()
         cancelEdit()
@@ -427,6 +439,65 @@ internal class MobileWorkspace(
         journalRefresh?.cancel()
         journalRefresh = null
         journalLoading = false
+    }
+
+    /**
+     * Reads a whole server photo for display, bounded by its kind's limit, through the current connection. Access
+     * denial locks the day like a journal read and returns null; other read failures are thrown to the caller.
+     */
+    suspend fun loadImage(record: MemoryRecord, asset: ReaderMediaAsset): ByteArray? {
+        val api = client ?: return null
+        val version = connectionVersion
+        if (asset.kind != MediaKind.IMAGE || asset.mimeType !in MediaKind.IMAGE.mimeTypes) return null
+        return try {
+            withContext(io) { api.readMedia(record.id, asset, MediaKind.IMAGE.maxBytes.toInt()) }
+                .takeIf { version == connectionVersion }
+        } catch (error: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (error !is CaptureApiException || error.status !in listOf(401, 403)) throw error
+            if (version == connectionVersion) lockJournal()
+            null
+        }
+    }
+
+    /** A bounded random-access reader for server audio or video, valid only while this connection stays active. */
+    fun mediaReader(record: MemoryRecord, asset: ReaderMediaAsset): RangeReader? {
+        val api = client ?: return null
+        if (asset.mimeType !in asset.kind.mimeTypes || asset.sizeBytes <= 0) return null
+        val version = connectionVersion
+        return RangeReader(asset.sizeBytes) { offset, length ->
+            if (activeConnection != version) throw IOException("The connection changed.")
+            api.readMediaRange(record.id, asset, offset, length)
+        }
+    }
+
+    /**
+     * Deletes a server memory with the phone's delete grant after the user confirmed. The server tombstones the ID and
+     * removes its originals. A failed or unconfirmed request keeps the entry, and a retry is safe because a repeat
+     * delete also succeeds.
+     */
+    fun deleteRecord(record: MemoryRecord, onDeleted: () -> Unit) = work {
+        val api = client ?: return@work
+        if (records?.contains(record) != true) return@work
+        val version = connectionVersion
+        deleteError = null
+        try {
+            withContext(io) { api.delete(record.id) }
+            if (version != connectionVersion) return@work
+            loadedRecords = loadedRecords?.filterNot { it.id == record.id }
+            if (edit?.id == record.id) cancelEdit()
+            journalNotice = "Entry deleted from Daymote."
+            onDeleted()
+        } catch (error: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (version != connectionVersion) return@work
+            if (error is CaptureApiException && error.status in listOf(401, 403)) {
+                lockJournal()
+                deleteError = "Daymote denied the deletion. Update the phone device token in Connection."
+            } else {
+                deleteError = "Could not confirm the deletion. The entry may still exist. Check your connection and try again."
+            }
+        }
     }
 
     fun startEdit(record: MemoryRecord) {

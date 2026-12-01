@@ -28,6 +28,17 @@ class AndroidMediaTest {
         assertFalse(Manifest.permission.WRITE_EXTERNAL_STORAGE in permissions)
         assertThrows(IllegalArgumentException::class.java) { captureUri(app, File(root, "draft")) }
         assertThrows(IllegalArgumentException::class.java) { captureUri(app, File(root, "audio/private")) }
+        assertThrows(IllegalArgumentException::class.java) { captureUri(app, File(root, "imports/picked")) }
+        val videoOutput = captureUri(app, File(root, "videos/${UUID.randomUUID()}"))
+        val videoIntent = CaptureVideoContract().createIntent(app, videoOutput)
+        assertEquals(MediaStore.ACTION_VIDEO_CAPTURE, videoIntent.action)
+        assertEquals(videoOutput, videoIntent.clipData!!.getItemAt(0).uri)
+        assertEquals(CAMERA_GRANTS, videoIntent.flags and CAMERA_GRANTS)
+        assertEquals(CaptureVideoContract.VIDEO_DURATION_HINT_SECONDS, videoIntent.getIntExtra(MediaStore.EXTRA_DURATION_LIMIT, 0))
+        assertEquals(80L * 1024 * 1024, videoIntent.getLongExtra(MediaStore.EXTRA_SIZE_LIMIT, 0))
+        assertFalse("android.permission.READ_MEDIA_VIDEO" in permissions)
+        assertFalse("android.permission.READ_MEDIA_AUDIO" in permissions)
+        assertFalse(Manifest.permission.READ_EXTERNAL_STORAGE in permissions)
         val uri = captureUri(app, original)
         val intent = CapturePhotoContract().createIntent(app, uri)
         assertEquals(MediaStore.ACTION_IMAGE_CAPTURE, intent.action)
@@ -46,14 +57,27 @@ class AndroidMediaTest {
         }
     }
 
-    @Test fun extractorAcceptsAacOriginalAndRejectsEmptyOrWrongContainer() {
-        val original = File.createTempFile("synthetic-", ".m4a", app.cacheDir)
+    @Test fun platformValidationMatchesTheAllowlistAndTheRequestedMedium() {
+        val original = File.createTempFile("synthetic-", ".bin", app.cacheDir)
+        fun load(asset: String) = instrumentation.context.assets.open(asset).use { input -> original.outputStream().use(input::copyTo) }
         try {
             assertNull(validateAndroidMedia(CaptureMedium.AUDIO, original))
-            instrumentation.context.assets.open("tone.wav").use { input -> original.outputStream().use(input::copyTo) }
-            assertNull(validateAndroidMedia(CaptureMedium.AUDIO, original))
-            instrumentation.context.assets.open("tone.m4a").use { input -> original.outputStream().use(input::copyTo) }
+            load("tone.m4a")
             assertEquals("audio/mp4", validateAndroidMedia(CaptureMedium.AUDIO, original))
+            assertNull("An audio-only MP4 is not a video", validateAndroidMedia(CaptureMedium.VIDEO, original))
+            load("tone.wav")
+            assertEquals("audio/wav", validateAndroidMedia(CaptureMedium.AUDIO, original))
+            load("clip.mp4")
+            assertEquals("video/mp4", validateAndroidMedia(CaptureMedium.VIDEO, original))
+            assertNull("A file with a video track is not audio", validateAndroidMedia(CaptureMedium.AUDIO, original))
+            assertNull(validateAndroidMedia(CaptureMedium.PHOTO, original))
+            load("photo.png")
+            assertNull(validateAndroidMedia(CaptureMedium.VIDEO, original))
+            assertEquals("image/png", validateAndroidMedia(CaptureMedium.PHOTO, original))
+            // Server photos are decoded from the bounded in-memory range read.
+            assertNotNull(decodePreview(android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(original.readBytes()))))
+            original.writeBytes(byteArrayOf(0, 0, 0, 24) + "ftypqt  ".toByteArray() + ByteArray(40))
+            assertNull("QuickTime is outside the server allowlist", validateAndroidMedia(CaptureMedium.VIDEO, original))
         } finally {
             original.delete()
         }
@@ -72,7 +96,18 @@ class AndroidMediaTest {
         val failure = AtomicBoolean(false)
         try {
             instrumentation.waitForIdleSync()
-            instrumentation.runOnMainSync { device.start(file, {}, { failure.set(true) }) }
+            // The emulator's audio input can still be initializing right after a cold boot; retry the start briefly.
+            var started: Throwable? = null
+            for (attempt in 1..3) {
+                started = null
+                instrumentation.runOnMainSync {
+                    started = runCatching { device.start(file, {}, { failure.set(true) }) }.exceptionOrNull()
+                    if (started != null) device.release()
+                }
+                if (started == null) break
+                Thread.sleep(2_000)
+            }
+            started?.let { throw it }
             Thread.sleep(1_000)
             instrumentation.runOnMainSync { device.stop() }
             assertFalse(failure.get())

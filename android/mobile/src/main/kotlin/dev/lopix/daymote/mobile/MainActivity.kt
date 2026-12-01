@@ -3,11 +3,13 @@ package dev.lopix.daymote.mobile
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
@@ -41,13 +43,14 @@ class MainActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("daymote_capture", MODE_PRIVATE) }
     private var speechLanguage by mutableStateOf(SpeechLanguage.SYSTEM)
     private var permissionRound: Long? = null
-    private var photoRound: UUID? = null
+    private var cameraRound: UUID? = null
+    private var pickerRound: UUID? = null
     private var audioPermissionRound: UUID? = null
-    private val photo = registerForActivityResult(CapturePhotoContract()) { accepted ->
-        val id = photoRound
-        photoRound = null
-        if (id != null) workspace.media?.cameraResult(id, accepted)
-    }
+    private val photo = registerForActivityResult(CapturePhotoContract()) { accepted -> cameraFinished(accepted) }
+    private val video = registerForActivityResult(CaptureVideoContract()) { accepted -> cameraFinished(accepted) }
+    // The system Photo Picker needs no storage permission; the library falls back to the document picker without it.
+    private val visualPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> pickerFinished(uri) }
+    private val audioPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> pickerFinished(uri) }
     private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val id = audioPermissionRound
         audioPermissionRound = null
@@ -64,7 +67,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         permissionRound = savedInstanceState?.getLong(PERMISSION_ROUND)?.takeIf { it != 0L }
-        photoRound = savedInstanceState?.getString("photo_round")?.let(UUID::fromString)
+        cameraRound = savedInstanceState?.getString(CAMERA_ROUND)?.let(UUID::fromString)
+        pickerRound = savedInstanceState?.getString(PICKER_ROUND)?.let(UUID::fromString)
         audioPermissionRound = savedInstanceState?.getString("audio_round")?.let(UUID::fromString)
         val languageTag = preferences.getString(SPEECH_LANGUAGE, null)
         speechLanguage = SpeechLanguage.entries.firstOrNull { it.tag == languageTag } ?: SpeechLanguage.SYSTEM
@@ -78,7 +82,8 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         permissionRound?.let { outState.putLong(PERMISSION_ROUND, it) }
-        photoRound?.let { outState.putString("photo_round", it.toString()) }
+        cameraRound?.let { outState.putString(CAMERA_ROUND, it.toString()) }
+        pickerRound?.let { outState.putString(PICKER_ROUND, it.toString()) }
         audioPermissionRound?.let { outState.putString("audio_round", it.toString()) }
     }
 
@@ -115,20 +120,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startMedia(medium: CaptureMedium) {
+    private fun cameraFinished(accepted: Boolean) {
+        val id = cameraRound
+        cameraRound = null
+        if (id != null) workspace.media?.cameraResult(id, accepted)
+    }
+
+    private fun pickerFinished(uri: Uri?) {
+        val id = pickerRound
+        pickerRound = null
+        if (id != null) workspace.media?.importResult(id, uri?.let { pickedSource(applicationContext, it) })
+    }
+
+    private fun startMedia(medium: CaptureMedium, import: Boolean) {
         val media = workspace.media ?: return
         if (workspace.busy || workspace.voice != null || permissionRound != null || audioPermissionRound != null ||
-            (medium == CaptureMedium.PHOTO && photoRound != null)) return
-        val draft = media.prepare(medium) ?: return
-        if (medium == CaptureMedium.PHOTO) {
-            photoRound = draft.identity.id
+            cameraRound != null || pickerRound != null) return
+        val draft = media.prepare(medium, import) ?: return
+        if (import) {
+            pickerRound = draft.identity.id
             try {
-                photo.launch(captureUri(this, requireNotNull(media.file)))
+                when (medium) {
+                    CaptureMedium.PHOTO -> visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    CaptureMedium.VIDEO -> visualPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    CaptureMedium.AUDIO -> audioPicker.launch(arrayOf("audio/*"))
+                }
             } catch (_: ActivityNotFoundException) {
-                photoRound = null
+                pickerRound = null
+                media.launchFailed("No file picker is available.")
+            } catch (_: RuntimeException) {
+                pickerRound = null
+                media.launchFailed("Could not open the file picker.")
+            }
+        } else if (medium != CaptureMedium.AUDIO) {
+            cameraRound = draft.identity.id
+            try {
+                val output = captureUri(this, requireNotNull(media.file))
+                if (medium == CaptureMedium.PHOTO) photo.launch(output) else video.launch(output)
+            } catch (_: ActivityNotFoundException) {
+                cameraRound = null
                 media.launchFailed("No camera app is available.")
             } catch (_: RuntimeException) {
-                photoRound = null
+                cameraRound = null
                 media.launchFailed("Could not open the camera.")
             }
         } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -157,5 +190,7 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val SPEECH_LANGUAGE = "speech_language"
         const val PERMISSION_ROUND = "permission_round"
+        const val CAMERA_ROUND = "camera_round"
+        const val PICKER_ROUND = "picker_round"
     }
 }

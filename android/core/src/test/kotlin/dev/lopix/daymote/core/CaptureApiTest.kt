@@ -210,6 +210,114 @@ class CaptureApiTest {
         }
     }
 
+    @Test
+    fun `media ranges carry the bearer only to the API, accept exactly the requested range and never follow redirects`() {
+        MockWebServer().use { server ->
+            val memory = UUID.randomUUID()
+            val bytes = ByteArray(1000) { (it % 251).toByte() }
+            val asset = ReaderMediaAsset(UUID.randomUUID(), MediaKind.VIDEO, "clip.mp4", "video/mp4", bytes.size.toLong(), "ready")
+            fun partial(start: Int, end: Int, total: Int = bytes.size, type: String = "video/mp4", body: ByteArray = bytes.copyOfRange(start, end + 1)) =
+                MockResponse().setResponseCode(206).setHeader("Content-Type", type)
+                    .setHeader("Content-Range", "bytes $start-$end/$total").setBody(okio.Buffer().write(body))
+            val api = api(server)
+            server.enqueue(partial(100, 355))
+            assertEquals(bytes.copyOfRange(100, 356).toList(), api.readMediaRange(memory, asset, 100, 256).toList())
+            val first = server.takeRequest()
+            assertEquals("GET", first.method)
+            assertEquals("/api/v1/memories/$memory/assets/${asset.id}/content", first.path)
+            assertEquals("bytes=100-355", first.getHeader("Range"))
+            assertEquals("Bearer $token", first.getHeader("Authorization"))
+            assertEquals("no-store", first.getHeader("Cache-Control"))
+
+            server.enqueue(partial(900, 999))
+            assertEquals(100, api.readMediaRange(memory, asset, 900, 4096).size)
+            assertEquals("bytes=900-999", server.takeRequest().getHeader("Range"))
+            server.enqueue(partial(0, 999))
+            assertEquals(bytes.toList(), api.readMedia(memory, asset, 2048).toList())
+            server.takeRequest()
+
+            for (wrong in listOf(partial(0, 99, total = 999), partial(1, 100, body = bytes.copyOfRange(0, 100)),
+                partial(0, 99, type = "text/html"),
+                MockResponse().setResponseCode(206).setHeader("Content-Type", "video/mp4")
+                    .setHeader("Content-Range", "bytes 0-99/1000").setBody(okio.Buffer().write(bytes.copyOfRange(0, 150))),
+                MockResponse().setResponseCode(206).setHeader("Content-Type", "video/mp4")
+                    .setHeader("Content-Range", "bytes 0-99/1000").setBody(okio.Buffer().write(bytes.copyOfRange(0, 40))),
+                MockResponse().setResponseCode(200).setHeader("Content-Type", "video/mp4").setBody(okio.Buffer().write(bytes)))) {
+                server.enqueue(wrong)
+                val error = assertThrows(java.io.IOException::class.java) { api.readMediaRange(memory, asset, 0, 100) }
+                if (error is CaptureApiException) assertEquals(200, error.status)
+                server.takeRequest()
+            }
+
+            MockWebServer().use { elsewhere ->
+                server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", elsewhere.url("/stolen").toString()))
+                val redirect = assertThrows(CaptureApiException::class.java) { api.readMediaRange(memory, asset, 0, 10) }
+                assertEquals(302, redirect.status)
+                server.takeRequest()
+                assertEquals(0, elsewhere.requestCount)
+            }
+            server.enqueue(MockResponse().setResponseCode(404).setBody("""{"detail":"asset_not_found"}"""))
+            assertEquals("asset_not_found", assertThrows(CaptureApiException::class.java) { api.readMediaRange(memory, asset, 0, 10) }.detail)
+            assertThrows(ProtocolException::class.java) { api.readMedia(memory, asset, 999) }
+            assertThrows(IllegalArgumentException::class.java) { api.readMediaRange(memory, asset, 1000, 10) }
+        }
+    }
+
+    @Test
+    fun `a dropped connection gets one range retry while HTTP errors and repeated drops fail`() {
+        MockWebServer().use { server ->
+            val memory = UUID.randomUUID()
+            val bytes = ByteArray(64) { it.toByte() }
+            val asset = ReaderMediaAsset(UUID.randomUUID(), MediaKind.AUDIO, "a.m4a", "audio/mp4", bytes.size.toLong(), "ready")
+            fun ok() = MockResponse().setResponseCode(206).setHeader("Content-Type", "audio/mp4")
+                .setHeader("Content-Range", "bytes 0-63/64").setBody(okio.Buffer().write(bytes))
+            fun drop() = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            val api = api(server)
+            server.enqueue(drop())
+            server.enqueue(ok())
+            assertEquals(bytes.toList(), api.readMediaRange(memory, asset, 0, 64).toList())
+            assertEquals(2, server.requestCount)
+            server.enqueue(drop())
+            server.enqueue(drop())
+            assertThrows(java.io.IOException::class.java) { api.readMediaRange(memory, asset, 0, 64) }
+            assertEquals(4, server.requestCount)
+            server.enqueue(MockResponse().setResponseCode(503).setBody("""{"detail":"media_upload_unavailable"}"""))
+            assertEquals(503, assertThrows(CaptureApiException::class.java) { api.readMediaRange(memory, asset, 0, 64) }.status)
+            assertEquals(5, server.requestCount)
+        }
+    }
+
+    @Test
+    fun `phone delete sends an empty DELETE and reports scope denial`() {
+        MockWebServer().use { server ->
+            val id = UUID.randomUUID()
+            val api = api(server)
+            server.enqueue(MockResponse().setResponseCode(204))
+            api.delete(id)
+            val request = server.takeRequest()
+            assertEquals("DELETE", request.method)
+            assertEquals("/api/v1/memories/$id", request.path)
+            assertEquals(0L, request.bodySize)
+            server.enqueue(MockResponse().setResponseCode(403).setBody("""{"detail":"insufficient_scope"}"""))
+            assertEquals(403, assertThrows(CaptureApiException::class.java) { api.delete(id) }.status)
+        }
+    }
+
+    @Test
+    fun `reader records expose attachment metadata and the original audio reference`() {
+        MockWebServer().use { server ->
+            val payload = draft.text(CaptureSource.ANDROID, raw)
+            val audio = UUID.randomUUID()
+            val body = record(payload).replace("\"original_audio_asset_id\":null,\"assets\":[]",
+                "\"original_audio_asset_id\":\"$audio\",\"assets\":[{\"id\":\"$audio\",\"kind\":\"audio\",\"display_filename\":\"a.m4a\"," +
+                    "\"mime_type\":\"audio/mp4\",\"size_bytes\":2240,\"media_timestamp\":null,\"state\":\"ready\"}]")
+            server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+            val read = api(server).get(payload.id)
+            assertEquals(audio, read.originalAudioAssetId)
+            assertEquals(listOf(ReaderMediaAsset(audio, MediaKind.AUDIO, "a.m4a", "audio/mp4", 2240, "ready")), read.assets)
+        }
+    }
+
     private fun api(server: MockWebServer, credential: String = token): CaptureApi =
         CaptureApi(CaptureApiConfig(server.url("/api/v1").toString(), credential, allowDebugHttp = true))
 

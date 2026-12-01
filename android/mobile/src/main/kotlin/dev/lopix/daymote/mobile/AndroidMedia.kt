@@ -9,6 +9,9 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.net.Uri
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import dev.lopix.daymote.core.MediaKind
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import java.io.File
@@ -27,6 +30,34 @@ internal class CapturePhotoContract : ActivityResultContracts.TakePicture() {
             clipData = ClipData.newRawUri("Daymote photo output", input)
             addFlags(CAMERA_GRANTS)
         }
+}
+
+/**
+ * System video capture into one app-owned output URI. Duration and size are hints the camera app may ignore, so the
+ * captured file is checked against the actual byte limit before review.
+ */
+internal class CaptureVideoContract : ActivityResultContracts.CaptureVideo() {
+    override fun createIntent(context: Context, input: Uri): Intent =
+        super.createIntent(context, input).apply {
+            clipData = ClipData.newRawUri("Daymote video output", input)
+            addFlags(CAMERA_GRANTS)
+            putExtra(MediaStore.EXTRA_DURATION_LIMIT, VIDEO_DURATION_HINT_SECONDS)
+            putExtra(MediaStore.EXTRA_SIZE_LIMIT, MediaKind.VIDEO.maxBytes)
+        }
+
+    companion object { const val VIDEO_DURATION_HINT_SECONDS = 60 }
+}
+
+/** Opens a picked URI once for a bounded copy. The provider's size is a hint; its display name is never used. */
+internal fun pickedSource(context: Context, uri: Uri): MediaSource {
+    val declared = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0).takeIf { it >= 0 } else null
+        }
+    }.getOrNull()
+    return MediaSource(declared) {
+        context.contentResolver.openInputStream(uri) ?: throw IOException("The selected file is unavailable.")
+    }
 }
 
 internal class AndroidOriginalRecorder(private val context: Context) : OriginalRecorder {
@@ -79,23 +110,33 @@ internal fun previewPhoto(file: File): Pair<String, Bitmap>? {
     }
 }
 
-internal fun validateAndroidMedia(medium: CaptureMedium, file: File): String? = when (medium) {
-    CaptureMedium.PHOTO -> previewPhoto(file)?.let { (mime, bitmap) -> bitmap.recycle(); mime }
-    CaptureMedium.AUDIO -> validateAudio(file)
+/**
+ * Returns the server MIME type for a valid original, or null. The container signature must match the server's
+ * allowlist for this medium, then the platform must decode a photo or find a readable track of the right type.
+ * Codec playability on other devices is not proven (DQA-008).
+ */
+internal fun validateAndroidMedia(medium: CaptureMedium, file: File): String? {
+    val candidates = signatureTypes(readPrefix(file, 64)) intersect medium.kind.mimeTypes
+    if (candidates.isEmpty()) return null
+    return when (medium) {
+        CaptureMedium.PHOTO -> previewPhoto(file)?.let { (mime, bitmap) -> bitmap.recycle(); mime.takeIf { it in candidates } }
+        CaptureMedium.VIDEO -> candidates.singleOrNull { it.startsWith("video/") }?.takeIf { hasTracks(file, video = true) }
+        CaptureMedium.AUDIO -> candidates.singleOrNull()?.takeIf { hasTracks(file, video = false) }
+    }
 }
 
-private fun validateAudio(file: File): String? {
-    if (!hasIsoFileType(file)) return null
+/** A video needs a readable video track; audio needs a readable audio track and no video track. */
+private fun hasTracks(file: File, video: Boolean): Boolean {
     val extractor = MediaExtractor()
     try {
         extractor.setDataSource(file.absolutePath)
-        if (extractor.trackCount != 1) return null
-        val track = extractor.getTrackFormat(0)
-        if (track.getString(MediaFormat.KEY_MIME) != MediaFormat.MIMETYPE_AUDIO_AAC) return null
-        extractor.selectTrack(0)
-        return if (extractor.sampleSize > 0) "audio/mp4" else null
+        val types = (0 until extractor.trackCount).map { extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty() }
+        val wanted = types.indexOfFirst { it.startsWith(if (video) "video/" else "audio/") }
+        if (wanted < 0 || (!video && types.any { it.startsWith("video/") })) return false
+        extractor.selectTrack(wanted)
+        return extractor.sampleSize > 0
     } catch (_: IOException) {
-        return null
+        return false
     } finally {
         extractor.release()
     }

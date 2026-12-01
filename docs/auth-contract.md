@@ -38,7 +38,7 @@ Re-enrollment issues a replacement device credential. Revoke the old device ID t
 | `GET /api/v1/memories` and `GET /api/v1/memories/{id}` | Read journal days and records | Read journal days and records | Denied |
 | `GET /api/v1/memories/{id}/revisions/{revision_id}` | Read | Read | Denied |
 | `POST /api/v1/memories/{id}/revisions` | Manual revision | Manual revision | Denied |
-| `DELETE /api/v1/memories/{id}` | Delete | Denied | Denied |
+| `DELETE /api/v1/memories/{id}` | Delete | Delete (since SP4.3) | Denied |
 | `PUT /api/v1/memories/{id}/assets/{asset_id}/content` | Any pending memory | Memories it declared | Memories it declared |
 | `GET /api/v1/memories/{id}/status`, `POST .../finalize` | Any | Own pending uploads and any ready memory | Memories bound to it |
 | `GET`/`HEAD /api/v1/memories/{id}/assets/{asset_id}/content` | Read media | Read media | Denied |
@@ -46,7 +46,7 @@ Re-enrollment issues a replacement device credential. Revoke the old device ID t
 
 Capture-only text and dictation creates return `id`, `captured_at` and `received_at`, including after an authorized edit. Attachment declarations return a media receipt to capture-only callers. Changed payloads and tombstones return the same generic `memory_id_conflict` for capture-only callers. Browser and phone receive a media receipt for pending declarations and a full record for ready replays. [Memory API](api.md)
 
-Memory and revision handlers authorize the operation and resolve the resource under the authenticated owner. Phone's read/edit scopes cover owner's metadata and manual text revisions. Capture-only grants creation and the matching receipt. SP3.2 adds the dedicated `read_media` grant for original bytes and ranges. The owner session and phone credentials hold it; capture-only credentials do not. Destructive media operations remain owner-only through memory deletion.
+Memory and revision handlers authorize the operation and resolve the resource under the authenticated owner. Phone's read/edit scopes cover owner's metadata and manual text revisions. Capture-only grants creation and the matching receipt. SP3.2 adds the dedicated `read_media` grant for original bytes and ranges. The owner session and phone credentials hold it; capture-only credentials do not. SP4.3 gives phone credentials the `delete` grant, so the phone can delete a memory after explicit confirmation through the same tombstone and original cleanup as the owner session. Capture-only credentials still cannot delete. Revoke the phone's device ID to remove read, edit and delete access from a lost phone.
 
 Pending uploads belong to the device or owner session recorded in `media_uploaders` (schema version 7). The owner can complete any upload without changing its binding. Another device can resume a device-bound upload only after the original credential is revoked or expires and only with the same role and an exact declaration replay. Pending status follows that binding and hides digests from other devices. The API requires the exact declared SHA-256 before accepting original bytes. Files remain outside public web roots and service-worker caches.
 

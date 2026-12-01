@@ -110,6 +110,8 @@ def main(gradle_command: list[str]) -> int:
             (exchange / "photo.png").write_bytes(original)
             shutil.copyfile(ROOT / "backend/tests/fixtures/sp34/photo.png", exchange / "camera.png")
             shutil.copyfile(ROOT / "android/mobile/src/androidTest/assets/tone.m4a", exchange / "tone.m4a")
+            shutil.copyfile(ROOT / "backend/tests/fixtures/sp34/clip.mp4", exchange / "clip.mp4")
+            shutil.copyfile(ROOT / "backend/tests/fixtures/sp34/tone.wav", exchange / "tone.wav")
             (exchange / "input.json").write_text(json.dumps({
                 "api": base + "/api/v1", "phone_token": phone_token, "capture_token": capture_token, "day": DAY,
                 "web_memory": web_memory, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
@@ -162,37 +164,48 @@ def main(gradle_command: list[str]) -> int:
                 with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
                     assert response.read() == (exchange / original_name).read_bytes()
             print("PASS phone photo and AAC/MP4 originals with owner byte equality.")
+            deleted = json.loads((exchange / "phone-delete-output.json").read_text(encoding="utf-8"))["memory_id"]
+            assert call(base, "GET", f"/api/v1/memories/{deleted}", owner)[0] == 404
+            assert deleted not in rows
+            print("PASS phone delete grant tombstoned a memory, confirmed by the owner session.")
             native_file = exchange / "native-media-output.json"
             if not native_file.is_file():
                 print("FAIL phone capture-to-outbox chain did not run. Include MediaCaptureLiveTest before "
                       "MediaLiveLoopbackTest in the Gradle command.")
                 return 1
             native_media = json.loads(native_file.read_text(encoding="utf-8"))
-            assert len(native_media) == 2, native_media
-            methods = set()
+            assert len(native_media) == 4, native_media
+            # fixture: (capture method, note, kind, MIME, references original audio)
+            expected = {
+                "camera.png": ("media_import", "Synthetic camera note", "image", "image/png", False),
+                "tone.m4a": ("audio_recording", None, "audio", "audio/mp4", True),
+                "clip.mp4": ("media_import", None, "video", "video/mp4", False),
+                "tone.wav": ("media_import", "Imported audio note", "audio", "audio/wav", False),
+            }
+            seen = set()
             for entry in native_media:
                 status, _, row = call(base, "GET", f"/api/v1/memories/{entry['memory_id']}", owner)
                 assert status == 200, status
                 assert (row["state"], row["source"]) == ("ready", "android"), (row["state"], row["source"])
                 assert row["original_text"] is None and row["original_transcript"] is None
                 assert row["transcript_segments"] == []
-                if row["capture_method"] == "audio_recording":
-                    assert row["original_audio_asset_id"] == entry["asset_id"] and row["original_note"] is None
-                    fixture = exchange / "tone.m4a"
-                else:
-                    assert row["capture_method"] == "media_import" and row["original_note"] == "Synthetic camera note"
-                    assert row["original_audio_asset_id"] is None
-                    fixture = exchange / "camera.png"
-                methods.add(row["capture_method"])
-                assert Path(entry["handoff"]).read_bytes() == fixture.read_bytes()
+                handoff = Path(entry["handoff"]).read_bytes()
+                name = next(candidate for candidate in expected if (exchange / candidate).read_bytes() == handoff)
+                method, note, kind, mime, references_audio = expected[name]
+                assert (row["capture_method"], row["original_note"]) == (method, note), (name, row["capture_method"])
+                assert row["original_audio_asset_id"] == (entry["asset_id"] if references_audio else None), name
+                [asset] = row["assets"]
+                assert (asset["id"], asset["kind"], asset["mime_type"]) == (entry["asset_id"], kind, mime), (name, asset)
+                fixture = exchange / name
+                seen.add(name)
                 path = f"/api/v1/memories/{entry['memory_id']}/assets/{entry['asset_id']}/content"
                 with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
                     retrieved = response.read()
                 assert retrieved == fixture.read_bytes()
                 assert hashlib.sha256(retrieved).hexdigest() == entry["sha256"]
-            assert methods == {"audio_recording", "media_import"}, methods
-            print("PASS phone MediaCapture handed photo and audio drafts to the outbox contract; shared MediaFiles "
-                  "staging and drainMedia finalized both with owner byte equality.")
+            assert seen == set(expected), seen
+            print("PASS phone MediaCapture handed camera photo, recording, camera video and an imported WAV to the outbox "
+                  "contract; shared MediaFiles staging and drainMedia finalized all four with owner byte equality.")
             print("PASS live loopback: Kotlin phone read the web entry, capture-only write reached the owner's day "
                   "without read access, and media streamed and finalized with byte-identical owner retrieval over "
                   "real HTTP, SQLite and private filesystem storage.")

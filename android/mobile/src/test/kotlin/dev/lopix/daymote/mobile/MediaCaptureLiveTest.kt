@@ -39,7 +39,7 @@ class MediaCaptureLiveTest {
     @get:Rule val storage = TemporaryFolder()
 
     @Test
-    fun `phone capture hands photo and AAC originals with stable identities to the media outbox`() = runTest {
+    fun `phone capture hands photo, AAC, video and imported audio originals with stable identities to the outbox`() = runTest {
         val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
         assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
         val input = Json.parseToJsonElement(File(exchange!!, "input.json").readText()).jsonObject
@@ -48,12 +48,10 @@ class MediaCaptureLiveTest {
         val handoff = File(exchange, "phone-handoff").apply { check(mkdirs() || isDirectory) }
         val outbox = HandoffOutbox(handoff)
         val root = storage.newFolder()
-        // Android decoders are unavailable on the JVM; signature checks stand in for ImageDecoder and MediaExtractor.
+        // Android decoders are unavailable on the JVM. The shared signature table stands in for ImageDecoder and
+        // MediaExtractor; MP4 is resolved by the requested medium instead of by its tracks.
         val capture = MediaCapture(MediaDraftStore(root), outbox, backgroundScope, StandardTestDispatcher(testScheduler), { medium, file ->
-            when (medium) {
-                CaptureMedium.PHOTO -> "image/png".takeIf { readPrefix(file, 8).contentEquals(PNG) }
-                CaptureMedium.AUDIO -> "audio/mp4".takeIf { hasIsoFileType(file) }
-            }
+            (signatureTypes(readPrefix(file, 64)) intersect medium.kind.mimeTypes).singleOrNull()
         }, {})
         capture.bind(owner)
 
@@ -74,9 +72,28 @@ class MediaCaptureLiveTest {
         runCurrent()
         assertNull(capture.draft)
 
-        assertEquals(listOf(photo.identity.id, audio.identity.id), outbox.sent.map(MemoryCreate::id))
-        assertEquals(listOf(photo.asset, audio.asset), outbox.assets)
+        val video = capture.prepare(CaptureMedium.VIDEO)!!
+        File(exchange, "clip.mp4").copyTo(capture.file!!, overwrite = true)
+        capture.cameraResult(video.identity.id, true)
+        runCurrent()
+        capture.send()
+        runCurrent()
+        assertNull(capture.draft)
+
+        // A picked file with an unknown provider size is copied with a bounded stream before review.
+        val imported = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        val picked = File(exchange, "tone.wav")
+        capture.importResult(imported.identity.id, MediaSource(null) { picked.inputStream() })
+        runCurrent()
+        capture.changeNote("Imported audio note")
+        capture.send()
+        runCurrent()
+        assertNull(capture.draft)
+
+        assertEquals(listOf(photo.identity.id, audio.identity.id, video.identity.id, imported.identity.id), outbox.sent.map(MemoryCreate::id))
+        assertEquals(listOf(photo.asset, audio.asset, video.asset, imported.asset), outbox.assets)
         assertEquals(photo.identity.capturedAt, outbox.sent[0].capturedAt)
+        assertEquals(imported.identity.capturedAt, outbox.sent[3].capturedAt)
         assertTrue("Accepted review copies must be released", root.walkTopDown().none { it.isFile })
         assertEquals("Saved on device.", capture.status)
     }
@@ -110,7 +127,4 @@ class MediaCaptureLiveTest {
         override suspend fun discardMedia(connection: DeviceConnection, id: UUID) = Unit
     }
 
-    private companion object {
-        val PNG = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-    }
 }

@@ -72,7 +72,8 @@ private val daymoteColors = lightColorScheme(
 
 private enum class Page(val title: String) { CAPTURE("Capture"), TODAY("Today"), CONNECTION("Connection") }
 private enum class CaptureMode(val title: String, val medium: CaptureMedium? = null) {
-    TEXT("Text"), DICTATION("Dictation"), PHOTO("Photo", CaptureMedium.PHOTO), AUDIO("Audio", CaptureMedium.AUDIO),
+    TEXT("Text"), DICTATION("Dictation"), PHOTO("Photo", CaptureMedium.PHOTO), VIDEO("Video", CaptureMedium.VIDEO),
+    AUDIO("Audio", CaptureMedium.AUDIO),
 }
 
 @Composable
@@ -84,7 +85,7 @@ internal fun DaymoteApp(
     speechLanguage: SpeechLanguage,
     chooseSpeechLanguage: (SpeechLanguage) -> Unit,
     protectConnection: (Boolean) -> Unit,
-    startMedia: (CaptureMedium) -> Unit,
+    startMedia: (CaptureMedium, Boolean) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(Page.CAPTURE) }
     var selected by remember(workspace.connectionVersion, workspace.day) { mutableStateOf<UUID?>(null) }
@@ -175,7 +176,7 @@ private fun CapturePane(
     speechLanguage: SpeechLanguage,
     chooseSpeechLanguage: (SpeechLanguage) -> Unit,
     copy: (String) -> Unit,
-    startMedia: (CaptureMedium) -> Unit,
+    startMedia: (CaptureMedium, Boolean) -> Unit,
 ) {
     var confirmClear by remember { mutableStateOf(false) }
     var chooseLanguage by remember { mutableStateOf(false) }

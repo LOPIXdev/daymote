@@ -33,6 +33,208 @@ class MediaCaptureTest {
     private val foreign = connection("c", "other.invalid")
     private val photo = File("../../backend/tests/fixtures/sp34/photo.png").readBytes()
     private val audio = File("src/androidTest/assets/tone.m4a").readBytes()
+    private val video = File("../../backend/tests/fixtures/sp34/clip.mp4").readBytes()
+    private val wav = File("../../backend/tests/fixtures/sp34/tone.wav").readBytes()
+
+    @Test fun cameraVideoUsesItsOwnOutputAndActualBytesDecideAcceptance() = runTest {
+        val fixture = fixture()
+        val capture = fixture.capture
+        val draft = capture.prepare(CaptureMedium.VIDEO)!!
+        assertEquals(MediaPhase.CAMERA, draft.phase)
+        assertEquals("videos", capture.file!!.parentFile!!.name)
+        capture.file!!.writeBytes(video)
+        capture.cameraResult(draft.identity.id, true)
+        runCurrent()
+        assertEquals(MediaPhase.REVIEW, capture.draft!!.phase)
+        assertEquals("video/mp4", capture.draft!!.mime)
+        capture.send()
+        runCurrent()
+        val sent = fixture.outbox.sent.single()
+        assertEquals(CaptureMethod.MEDIA_IMPORT, sent.captureMethod)
+        assertNull(sent.originalAudioAssetId)
+        assertEquals(draft.identity.capturedAt, sent.capturedAt)
+        assertEquals("video.mp4", fixture.outbox.filenames.single())
+
+        // A camera app that ignores the size hint is rejected after capture, never enqueued.
+        val oversized = capture.prepare(CaptureMedium.VIDEO)!!
+        java.io.RandomAccessFile(capture.file!!, "rw").use { it.setLength(CaptureMedium.VIDEO.kind.maxBytes + 1) }
+        capture.cameraResult(oversized.identity.id, true)
+        runCurrent()
+        assertNull(capture.draft)
+        assertEquals("This video is larger than 80 MiB. Choose a smaller file.", capture.status)
+        val empty = capture.prepare(CaptureMedium.VIDEO)!!
+        capture.cameraResult(empty.identity.id, true)
+        runCurrent()
+        assertEquals("The video was empty. Try again.", capture.status)
+        assertEquals(1, fixture.outbox.sent.size)
+        assertTrue(fixture.root.walkTopDown().none { it.isFile && it.name != "draft" })
+    }
+
+    @Test fun importCopiesUnknownLengthIntoPrivateStagingAndKeepsTheActionTime() = runTest {
+        val fixture = fixture()
+        val capture = fixture.capture
+        val picked = storage.newFile("provider.wav").apply { writeBytes(wav) }
+        val draft = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        assertEquals(MediaPhase.PICKER, draft.phase)
+        assertTrue(draft.imported)
+        var opened = 0
+        capture.importResult(draft.identity.id, MediaSource(null) { opened++; picked.inputStream() })
+        assertEquals(MediaPhase.IMPORTING, capture.draft!!.phase)
+        runCurrent()
+        val review = capture.draft!!
+        assertEquals(MediaPhase.REVIEW, review.phase)
+        assertEquals("audio/wav", review.mime)
+        assertEquals(1, opened)
+        assertEquals("imports", capture.file!!.parentFile!!.name)
+        assertArrayEquals(wav, capture.file!!.readBytes())
+        assertArrayEquals(wav, picked.readBytes())
+        capture.changeNote("Imported")
+        capture.send()
+        runCurrent()
+        val sent = fixture.outbox.sent.single()
+        assertEquals(CaptureMethod.MEDIA_IMPORT, sent.captureMethod)
+        assertNull("An imported file is not a phone recording", sent.originalAudioAssetId)
+        assertEquals(draft.identity.capturedAt, sent.capturedAt)
+        assertEquals("Imported", sent.originalNote)
+        assertEquals("imported-audio.wav", fixture.outbox.filenames.single())
+        assertTrue(picked.exists())
+    }
+
+    @Test fun oversizedUnknownLengthAndDeclaredOversizeStopWithoutTouchingTheSource() = runTest {
+        val fixture = fixture()
+        val capture = fixture.capture
+        val first = capture.prepare(CaptureMedium.PHOTO, import = true)!!
+        var served = 0L
+        val endless = object : java.io.InputStream() {
+            override fun read() = read(ByteArray(1), 0, 1)
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int { served += length; return length }
+        }
+        capture.importResult(first.identity.id, MediaSource(null) { endless })
+        runCurrent()
+        assertNull(capture.draft)
+        assertEquals("This photo is larger than 15 MiB. Choose a smaller file.", capture.status)
+        assertTrue("The copy stops one buffer past the limit", served <= CaptureMedium.PHOTO.kind.maxBytes + 128 * 1024)
+        assertTrue(fixture.root.walkTopDown().none { it.isFile })
+
+        val second = capture.prepare(CaptureMedium.VIDEO, import = true)!!
+        capture.importResult(second.identity.id, MediaSource(CaptureMedium.VIDEO.kind.maxBytes + 1) { error("Must not open") })
+        assertNull(capture.draft)
+        assertEquals("This video is larger than 80 MiB. Choose a smaller file.", capture.status)
+        assertTrue(fixture.outbox.sent.isEmpty())
+    }
+
+    @Test fun unsupportedProviderErrorCancelAndStorageKeepTheSourceAndReportPrecisely() = runTest {
+        val fixture = fixture()
+        val capture = fixture.capture
+        val heic = byteArrayOf(0, 0, 0, 24) + "ftypheic".toByteArray() + ByteArray(40)
+        val source = storage.newFile("picked.heic").apply { writeBytes(heic) }
+        val first = capture.prepare(CaptureMedium.PHOTO, import = true)!!
+        capture.importResult(first.identity.id, MediaSource(source.length()) { source.inputStream() })
+        runCurrent()
+        assertEquals("This file is not a supported photo. Use a JPEG, PNG or WebP photo. HEIC photos are not supported.", capture.status)
+        assertArrayEquals(heic, source.readBytes())
+        val video = capture.prepare(CaptureMedium.VIDEO, import = true)!!
+        capture.importResult(video.identity.id, MediaSource(null) { storage.newFile("photo.png").apply { writeBytes(photo) }.inputStream() })
+        runCurrent()
+        assertTrue(capture.status!!.startsWith("This file is not a supported video."))
+
+        val revoked = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        capture.importResult(revoked.identity.id, MediaSource(null) { throw SecurityException("grant expired") })
+        runCurrent()
+        assertEquals("Could not read the selected file. Choose it again.", capture.status)
+
+        val cancelled = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        capture.importResult(cancelled.identity.id, null)
+        assertNull(capture.draft)
+        assertNull(capture.status)
+
+        val stopped = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        val slow = object : java.io.InputStream() {
+            override fun read() = 0
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                capture.cancel() // The user taps Cancel import while the copy is running.
+                return length
+            }
+        }
+        capture.importResult(stopped.identity.id, MediaSource(null) { slow })
+        runCurrent()
+        assertNull(capture.draft)
+        assertFalse(capture.busy)
+        assertTrue(fixture.root.walkTopDown().none { it.isFile })
+        assertTrue(fixture.outbox.sent.isEmpty())
+    }
+
+    @Test fun importNeedsRoomForTheDeclaredCopy() = runTest {
+        val fixture = fixture(free = MediaDraftStore.MIN_FREE_BYTES + 1024)
+        val capture = fixture.capture
+        val draft = capture.prepare(CaptureMedium.AUDIO, import = true)!!
+        capture.importResult(draft.identity.id, MediaSource(4096) { error("Must not open") })
+        runCurrent()
+        assertEquals("Not enough free storage to copy this file. Free up space and choose it again.", capture.status)
+        assertNull(capture.draft)
+    }
+
+    @Test fun pickerResultsSurviveRecreationAndAnInterruptedCopyIsExplained() = runTest {
+        val fixture = fixture()
+        val draft = fixture.capture.prepare(CaptureMedium.PHOTO, import = true)!!
+        val recovered = fixture.newCapture()
+        val picked = storage.newFile("picked.png").apply { writeBytes(photo) }
+        recovered.importResult(draft.identity.id, MediaSource(picked.length()) { picked.inputStream() })
+        recovered.bind(owner)
+        runCurrent()
+        assertEquals(MediaPhase.REVIEW, recovered.draft!!.phase)
+        assertEquals(draft.identity, recovered.draft!!.identity)
+        recovered.cancel()
+
+        val copying = recovered.prepare(CaptureMedium.PHOTO, import = true)!!
+        fixture.store.save(copying.copy(phase = MediaPhase.IMPORTING))
+        fixture.store.source(copying).writeBytes(photo.copyOf(20))
+        val afterDeath = fixture.newCapture().apply { bind(owner) }
+        assertNull(afterDeath.draft)
+        assertEquals("The file copy was interrupted. Choose the file again.", afterDeath.status)
+        assertTrue(fixture.root.walkTopDown().none { it.isFile })
+    }
+
+    @Test fun reviewDraftsWrittenBeforeImportsExistedStillRestore() = runTest {
+        val root = storage.newFolder()
+        val identity = CaptureDraft(UUID.randomUUID(), Instant.parse("2026-11-29T09:20:00.654321Z"))
+        val asset = UUID.randomUUID()
+        java.io.DataOutputStream(File(root, "draft").outputStream()).use {
+            listOf(identity.id.toString(), identity.capturedAt.toString(), asset.toString(), owner.scope, "AUDIO", "REVIEW", "audio/mp4")
+                .forEach(it::writeUTF)
+            it.writeBoolean(false)
+        }
+        File(root, "audio").mkdirs()
+        File(File(root, "audio"), asset.toString()).writeBytes(audio)
+        val restored = MediaDraftStore(root).restore()!!
+        assertFalse(restored.imported)
+        assertEquals(MediaPhase.REVIEW, restored.phase)
+        assertEquals(CaptureMethod.AUDIO_RECORDING, restored.payload().captureMethod)
+    }
+
+    @Test fun signaturesMirrorTheServerAllowlist() {
+        fun header(vararg prefix: Int, ascii: String = "") = (prefix.map(Int::toByte).toByteArray() + ascii.toByteArray()).copyOf(64)
+        fun ftyp(brand: String) = header(0, 0, 0, 24, ascii = "ftyp$brand")
+        assertEquals(setOf("image/jpeg"), signatureTypes(header(0xFF, 0xD8, 0xFF, 0xE0)))
+        assertEquals(setOf("image/png"), signatureTypes(photo))
+        assertEquals(setOf("image/webp"), signatureTypes(header(ascii = "RIFF\u0000\u0000\u0000\u0000WEBP")))
+        assertEquals(setOf("audio/wav"), signatureTypes(wav))
+        assertEquals(setOf("audio/ogg"), signatureTypes(header(ascii = "OggS")))
+        assertEquals(setOf("audio/webm", "video/webm"), signatureTypes(header(0x1A, 0x45, 0xDF, 0xA3, ascii = "....webm")))
+        assertEquals(emptySet<String>(), signatureTypes(header(0x1A, 0x45, 0xDF, 0xA3, ascii = "....matroska")))
+        assertEquals(setOf("video/mp4", "audio/mp4"), signatureTypes(video))
+        assertEquals(setOf("audio/mp4"), signatureTypes(audio))
+        assertEquals(setOf("video/mp4"), signatureTypes(ftyp("M4V ")))
+        assertEquals(emptySet<String>(), signatureTypes(ftyp("qt  ")))
+        assertEquals(emptySet<String>(), signatureTypes(ftyp("heic")))
+        assertEquals(emptySet<String>(), signatureTypes(ftyp("mif1")))
+        assertTrue("audio/aac" in signatureTypes(header(0xFF, 0xF1, 0x50, 0x80)))
+        assertEquals(setOf("audio/aac"), signatureTypes(header(ascii = "ADIF")))
+        assertEquals(setOf("audio/mpeg"), signatureTypes(header(ascii = "ID3")))
+        assertEquals(setOf("audio/mpeg"), signatureTypes(header(0xFF, 0xFB, 0x90, 0x64)))
+        assertEquals(emptySet<String>(), signatureTypes(header(ascii = "%PDF-1.7")))
+        assertEquals(emptySet<String>(), signatureTypes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())))
+    }
 
     @Test fun cancelledEmptyAndLateCameraResultsLeaveNoReadyDraft() = runTest {
         val fixture = fixture()
@@ -335,9 +537,12 @@ class MediaCaptureTest {
         val capture = newCapture().apply { bind(owner) }
         fun newCapture() = MediaCapture(store, outbox, tests.backgroundScope,
             StandardTestDispatcher(tests.testScheduler), { medium, file ->
+                val bytes = file.readBytes()
                 when {
-                    medium == CaptureMedium.PHOTO && file.readBytes().contentEquals(photo) -> "image/png"
-                    medium == CaptureMedium.AUDIO && file.readBytes().contentEquals(audio) -> "audio/mp4"
+                    medium == CaptureMedium.PHOTO && bytes.contentEquals(photo) -> "image/png"
+                    medium == CaptureMedium.AUDIO && bytes.contentEquals(audio) -> "audio/mp4"
+                    medium == CaptureMedium.AUDIO && bytes.contentEquals(wav) -> "audio/wav"
+                    medium == CaptureMedium.VIDEO && bytes.contentEquals(video) -> "video/mp4"
                     else -> null
                 }
             }, { revoked.add(it) }, elapsed = { clock })
@@ -363,6 +568,7 @@ class MediaCaptureTest {
         val snapshot = MutableStateFlow(MediaSnapshot(emptyList()))
         val sent = mutableListOf<MemoryCreate>()
         val assets = mutableListOf<UUID>()
+        val filenames = mutableListOf<String>()
         val jobs = mutableListOf<MediaProgress>()
         var fail = false
         var loseReplyAfterCommit = false
@@ -371,6 +577,7 @@ class MediaCaptureTest {
         override suspend fun enqueueMedia(connection: DeviceConnection, draft: MemoryCreate, inputs: List<MediaInput>) {
             sent += draft
             assets += inputs.single().id
+            filenames += inputs.single().filename
             assertTrue(inputs.single().open().use { it.read() } >= 0)
             if (fail) throw IOException("fixture")
             if (jobs.none { it.id == draft.id }) jobs += MediaProgress(draft.id, draft.capturedAt, MediaState.PENDING, emptyList())

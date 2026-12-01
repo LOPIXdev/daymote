@@ -5,6 +5,9 @@ import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.core.CaptureSource
 import dev.lopix.daymote.core.MemoryCreate
 import dev.lopix.daymote.core.MemoryRecord
+import dev.lopix.daymote.core.MediaKind
+import dev.lopix.daymote.nativecapture.MediaProgress
+import dev.lopix.daymote.nativecapture.MediaState
 import dev.lopix.daymote.nativecapture.QueuedCapture
 import java.time.Instant
 import java.time.LocalDate
@@ -64,6 +67,13 @@ internal sealed interface TimelineEntry {
         override val capturedAt get() = queued.payload.capturedAt
         override val text get() = queued.payload.displayText
     }
+
+    /** A media job still on this phone. It has no server copy to show until its local acknowledgement. */
+    data class PendingMedia(val job: MediaProgress) : TimelineEntry {
+        override val id get() = job.id
+        override val capturedAt get() = job.capturedAt
+        override val text get() = ""
+    }
 }
 
 internal fun timelineEntries(
@@ -71,12 +81,39 @@ internal fun timelineEntries(
     zone: ZoneId,
     records: List<MemoryRecord>,
     pending: List<QueuedCapture>,
+    media: List<MediaProgress> = emptyList(),
 ): List<TimelineEntry> {
     val local = pending.filter { it.payload.capturedAt.atZone(zone).toLocalDate() == day }
-    val pendingIds = pending.mapTo(mutableSetOf()) { it.payload.id }
+    val localMedia = media.filter { it.capturedAt.atZone(zone).toLocalDate() == day }
+    val pendingIds = pending.mapTo(mutableSetOf()) { it.payload.id } + media.map { it.id }
     return (records.distinctBy { it.id }.filterNot { it.id in pendingIds }.map(TimelineEntry::Saved) +
-        local.map(TimelineEntry::Pending))
+        local.map(TimelineEntry::Pending) + localMedia.distinctBy { it.id }.map(TimelineEntry::PendingMedia))
         .sortedWith(compareBy<TimelineEntry> { it.capturedAt }.thenBy { it.id.toString() })
+}
+
+/** A short description of a record's attachments, used when it has no display text or note. */
+internal fun attachmentSummary(record: MemoryRecord): String? {
+    if (record.assets.isEmpty()) return null
+    val kinds = record.assets.map { asset ->
+        when {
+            asset.id == record.originalAudioAssetId -> "Audio recording"
+            asset.kind == MediaKind.IMAGE -> "Photo"
+            asset.kind == MediaKind.VIDEO -> "Video"
+            else -> "Audio"
+        }
+    }
+    return kinds.distinct().joinToString(" · ") + if (kinds.size > 1) " (${kinds.size} attachments)" else ""
+}
+
+internal fun mediaStateLabel(state: MediaState): String = when (state) {
+    MediaState.PENDING -> "Pending"
+    MediaState.UPLOADING -> "Uploading"
+    MediaState.UPLOADED -> "Verifying upload"
+    MediaState.RETRYABLE -> "Retry available"
+    MediaState.BLOCKED -> "Blocked"
+    MediaState.AUTH_PAUSED -> "Connection needs attention"
+    MediaState.CANCELLED -> "Upload paused"
+    MediaState.SYNCED -> "Synced"
 }
 
 internal fun CaptureSource.label(): String = when (this) {

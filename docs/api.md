@@ -11,7 +11,7 @@ SP2.3 makes `/api/v1/memories` the canonical resource and SP2.4 makes it the onl
 | `GET /api/v1/memories/{id}` | Read | Read | Denied | `200` ready record |
 | `POST /api/v1/memories/{id}/revisions` | Edit | Edit | Denied | `201` manual revision |
 | `GET /api/v1/memories/{id}/revisions/{revision_id}` | Read | Read | Denied | `200` manual or accepted revision |
-| `DELETE /api/v1/memories/{id}` | Delete | Denied | Denied | `204` empty |
+| `DELETE /api/v1/memories/{id}` | Delete | Delete | Denied | `204` empty |
 | `PUT /api/v1/memories/{id}/assets/{asset_id}/content` | Any pending memory | Memories it declared | Memories it declared | `201` stored, `200` identical replay |
 | `GET /api/v1/memories/{id}/status` | Any | Own pending uploads and any ready memory | Memories bound to it | `200` media receipt |
 | `POST /api/v1/memories/{id}/finalize` | Any | Own pending uploads and any ready memory | Memories bound to it | `200` verified ready receipt |
@@ -60,7 +60,7 @@ Write a manual revision with a new UUID, the current `expected_version`, and at 
 
 The response has `id`, `kind`, `provenance`, `input_version`, nullable `source_revision_id`, `result_version`, UTC `created_at`, and nullable `text` and `note`. A duplicate revision ID or stale version returns `409 revision_conflict`. After a lost revision reply, read the revision by its UUID before deciding whether to retry. Use the item head and `source_revision_id` to follow accepted history. The HTTP write route accepts manual revisions only.
 
-An owner deletion records a tombstone even for an unseen ID and returns `204` on repeat. Since SP3.1 it also removes the memory's private original and staging files; any file that cannot be removed immediately is cleaned by the next startup reconciliation. Reading the deleted item or its revisions returns a missing response. Delete requests require an empty body.
+An owner or phone deletion records a tombstone even for an unseen ID and returns `204` on repeat. The phone gained the delete grant in SP4.3. Since SP3.1 it also removes the memory's private original and staging files; any file that cannot be removed immediately is cleaned by the next startup reconciliation. Reading the deleted item or its revisions returns a missing response. Delete requests require an empty body.
 
 ## Error contract and bounds
 
