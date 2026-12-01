@@ -9,6 +9,7 @@ import dev.lopix.daymote.core.CaptureApi
 import dev.lopix.daymote.core.CaptureApiException
 import dev.lopix.daymote.core.CaptureDraft
 import dev.lopix.daymote.core.DeviceRole
+import dev.lopix.daymote.core.JournalDay
 import dev.lopix.daymote.core.MemoryRecord
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
@@ -21,6 +22,7 @@ import java.io.InterruptedIOException
 import java.net.ProtocolException
 import java.net.SocketException
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import javax.net.ssl.SSLException
 import kotlinx.coroutines.CancellationException
@@ -46,6 +48,13 @@ internal enum class VoicePhase(val label: String) {
     LISTENING("Listening…"), TRANSCRIBING("Preparing transcript…"),
 }
 
+internal enum class JournalProblem(val message: String) {
+    OFFLINE("Could not reach Daymote. Check your connection."),
+    UNVERIFIED("Could not verify the journal response."),
+    UNAVAILABLE("Daymote could not load this day."),
+    AUTH("Access denied. Update the phone device token in Connection."),
+}
+
 internal data class VoiceAttempt(
     val round: Long,
     val draft: CaptureDraft,
@@ -55,7 +64,7 @@ internal data class VoiceAttempt(
     val partial: String? = null,
 )
 
-internal data class InboxEdit(val id: UUID, val text: String)
+internal data class EntryEdit(val id: UUID, val text: String)
 
 /** Reuses a revision ID only for an identical retry, so a lost reply can be confirmed by reading it back. */
 private data class RevisionAttempt(val memoryId: UUID, val revisionId: UUID, val text: String, val version: Long)
@@ -66,18 +75,26 @@ internal class MobileWorkspace(
     private val allowDebugHttp: Boolean = BuildConfig.DEBUG,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val beginDraft: () -> CaptureDraft = { CaptureDraft.begin() },
-    private val today: () -> LocalDate = ::journalToday,
+    private val today: (ZoneId) -> LocalDate = { LocalDate.now(it) },
 ) : ViewModel() {
-    private var connection: DeviceConnection? = null
+    private var connection by mutableStateOf<DeviceConnection?>(null)
     private var revisionAttempt: RevisionAttempt? = null
     private var queueObserver: Job? = null
-    private var inboxRefresh: Job? = null
+    private var journalRefresh: Job? = null
+    private var journalVisible = false
     private var client: CaptureApi? = null
     private var voiceRound = 0L
+    private var draftScope: String? = null
+    private var lastSaved: UUID? = null
+    private var lastSynced: UUID? = null
+    private var selectedDate by mutableStateOf<LocalDate?>(null)
+    private var loadedDay by mutableStateOf<LocalDate?>(null)
 
     var busy by mutableStateOf(false)
         private set
     var url by mutableStateOf<String?>(null)
+        private set
+    var connectionVersion by mutableStateOf(0L)
         private set
     var settingsStatus by mutableStateOf<String?>(null)
         private set
@@ -91,44 +108,60 @@ internal class MobileWorkspace(
         private set
     var pending by mutableStateOf(emptyList<QueuedCapture>())
         private set
-    var lastSynced by mutableStateOf<UUID?>(null)
+    var queueStatus by mutableStateOf<String?>(null)
         private set
     var captureStatus by mutableStateOf<String?>(null)
         private set
-    /** Today's journal day from the server, in ascending capture order. */
-    var records by mutableStateOf<List<MemoryRecord>?>(null)
+    var zone by mutableStateOf(defaultJournalZone)
         private set
-    var inboxError by mutableStateOf<String?>(null)
+    val day: LocalDate get() = selectedDate ?: today(zone)
+    val isToday: Boolean get() = day == today(zone)
+    val draftLocked: Boolean get() = draftScope != null && draftScope != connection?.scope
+    private var loadedRecords by mutableStateOf<List<MemoryRecord>?>(null)
+    val records: List<MemoryRecord>? get() = loadedRecords.takeIf { loadedDay == day }
+    var journalLoading by mutableStateOf(false)
         private set
-    var edit by mutableStateOf<InboxEdit?>(null)
+    var journalProblem by mutableStateOf<JournalProblem?>(null)
+        private set
+    var editError by mutableStateOf<String?>(null)
+        private set
+    var edit by mutableStateOf<EntryEdit?>(null)
         private set
 
     init {
         work {
             storeAction("Could not read the saved connection. Enter it again.") {
-                withContext(io) { store.load() }?.let(::connect)
+                val saved = withContext(io) { store.load() }
+                if (saved?.role == DeviceRole.PHONE) connect(saved)
+                else if (saved != null) settingsStatus = "Enter a phone device token."
             }
         }
     }
 
     fun changeText(text: String) {
-        if (voice != null || busy) return
-        val draft = editor.draft ?: if (text.isEmpty()) null else beginDraft()
+        if (voice != null || busy || draftLocked) return
+        val draft = editor.draft ?: if (text.isEmpty()) null else beginDraft().also { draftScope = connection?.scope }
         editor = editor.copy(draft = draft, text = text)
         captureStatus = null
         voiceError = null
     }
 
     fun clearDraft() {
-        if (voice != null) return
+        if (voice != null || busy) return
+        resetDraft()
+        captureStatus = null
+    }
+
+    private fun resetDraft() {
         editor = CaptureEditor()
+        draftScope = null
         voiceError = null
         offerSystemSpeech = false
     }
 
     fun beginVoice(engine: SpeechEngine, language: SpeechLanguage): VoiceAttempt? {
-        if (busy || voice != null || !editor.canSpeak) return null
-        if (editor.segments.isEmpty()) editor = CaptureEditor()
+        if (busy || draftLocked || voice != null || !editor.canSpeak) return null
+        if (editor.segments.isEmpty()) resetDraft()
         val draft = editor.draft ?: beginDraft()
         return VoiceAttempt(++voiceRound, draft, engine, language).also {
             voice = it
@@ -156,14 +189,20 @@ internal class MobileWorkspace(
             offerSystemSpeech = attempt.engine == SpeechEngine.ON_DEVICE
             return
         }
-        if (editor.segments.isEmpty()) {
-            editor = CaptureEditor(attempt.draft, text, listOf(text))
-        } else {
-            val previous = editor.text
+        val segments = editor.segments + text
+        val original = segments.joinToString("\n")
+        val previous = editor.text
+        val reviewed = if (editor.segments.isEmpty() || previous == editor.original) original else {
             val needsSpace = previous.isNotEmpty() && !previous.last().isWhitespace() && !text.first().isWhitespace()
             val separator = if (needsSpace) " " else ""
-            editor = editor.copy(text = previous + separator + text, segments = editor.segments + text)
+            previous + separator + text
         }
+        if (!validText(original) || !validText(reviewed)) {
+            voiceError = "This round would exceed 10,000 characters. The previous transcript is still available."
+            return
+        }
+        if (editor.draft == null) draftScope = connection?.scope
+        editor = CaptureEditor(attempt.draft, reviewed, segments)
     }
 
     fun voiceFailed(round: Long, message: String, canTrySystem: Boolean = false) {
@@ -177,8 +216,12 @@ internal class MobileWorkspace(
         voiceError = "Speech recognition is unavailable. You can still type your thought."
     }
 
+    fun microphoneDenied(round: Long) {
+        voiceFailed(round, "Microphone access is needed to speak. You can type instead.")
+    }
+
     fun saveDraft() = work {
-        if (voice != null) return@work
+        if (voice != null || draftLocked) return@work
         val payload = editor.payload() ?: return@work
         val owner = connection
         if (owner == null) {
@@ -186,25 +229,31 @@ internal class MobileWorkspace(
             return@work
         }
         queueAction("Could not save on this device. Your draft is still open.") {
+            draftScope = owner.scope
             outbox.enqueue(owner, payload)
-            clearDraft()
+            resetDraft()
+            lastSaved = payload.id
             captureStatus = if (lastSynced == payload.id) "Synced" else "Saved on device · Pending"
         }
     }
 
     fun retryPending() = work {
         val owner = connection ?: return@work
-        queueAction("Could not schedule sync. Try again.") {
+        queueStatus = null
+        queueAction("Could not schedule sync. Try again.", report = { queueStatus = it }) {
             outbox.retry(owner)
-            if (pending.any { !it.terminal }) captureStatus = "Retry queued."
+            if (pending.any { !it.terminal }) queueStatus = "Retry queued."
         }
     }
 
-    fun discardPending(id: UUID) = work {
+    fun discardPending(id: UUID, version: Long) = work {
+        if (version != connectionVersion || pending.none { it.payload.id == id }) return@work
         val owner = connection ?: return@work
-        queueAction("Could not discard the pending copy. Try again.") {
+        queueStatus = null
+        queueAction("Could not discard the pending copy. Try again.", report = { queueStatus = it }) {
             outbox.discard(owner, listOf(id))
-            captureStatus = "Pending copy discarded."
+            if (lastSaved == id && lastSynced != id) captureStatus = null
+            queueStatus = "Pending copy discarded."
         }
     }
 
@@ -236,66 +285,144 @@ internal class MobileWorkspace(
     }
 
     private fun connect(owner: DeviceConnection?) {
+        cancelJournalRefresh()
         queueObserver?.cancel()
+        voice = null
+        voiceError = null
+        offerSystemSpeech = false
+        connectionVersion++
         connection = owner
         client = owner?.client()
         url = owner?.url
         edit = null
+        editError = null
         revisionAttempt = null
-        records = null
-        inboxError = null
+        zone = defaultJournalZone
+        selectedDate = null
+        clearJournal()
+        journalProblem = null
         captureStatus = null
+        queueStatus = null
         pending = emptyList()
         lastSynced = null
+        lastSaved = null
         if (owner != null) queueObserver = viewModelScope.launch {
-            outbox.observe(owner).catch { captureStatus = "Could not read pending drops." }.collect { snapshot ->
+            outbox.observe(owner).catch { queueStatus = "Could not read pending entries." }.collect { snapshot ->
                 val newlyBlocked = pending.none { it.failure == QueueFailure.AUTH } &&
                     snapshot.pending.any { it.failure == QueueFailure.AUTH }
                 pending = snapshot.pending
-                if (newlyBlocked) {
-                    cancelInboxRefresh()
-                    records = null
-                    edit = null
-                    inboxError = QueueFailure.AUTH.message
-                }
-                if (snapshot.lastSynced != null && snapshot.lastSynced != lastSynced && pending.isEmpty()) {
+                val newReceipt = snapshot.lastSynced != null && snapshot.lastSynced != lastSynced
+                if (newReceipt && snapshot.lastSynced == lastSaved) {
                     captureStatus = "Synced"
                 }
                 lastSynced = snapshot.lastSynced
+                if (newlyBlocked) {
+                    lockJournal()
+                } else if (newReceipt && journalProblem != JournalProblem.AUTH) {
+                    refreshJournalIfVisible()
+                }
             }
         }
+        refreshJournalIfVisible()
     }
 
-    fun refreshInbox() {
-        if (busy || client == null) return
-        // Enter the busy/finally block before exposing a cancellable job to the UI.
-        inboxRefresh = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            busy = true
+    fun openJournal() {
+        journalVisible = true
+        refreshJournal()
+    }
+
+    fun closeJournal() {
+        journalVisible = false
+        cancelJournalRefresh()
+        cancelEdit()
+    }
+
+    fun refreshJournalIfVisible() {
+        if (journalVisible) refreshJournal()
+    }
+
+    fun moveDay(offset: Long) = selectDay(day.plusDays(offset))
+
+    fun selectToday() = selectDay(null)
+
+    private fun selectDay(date: LocalDate?) {
+        selectedDate = date
+        clearJournal()
+        cancelEdit()
+        refreshJournal()
+    }
+
+    fun refreshJournal() {
+        val api = client ?: return
+        cancelJournalRefresh()
+        val requested = day
+        val followToday = selectedDate == null
+        journalRefresh = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            journalLoading = true
             try {
-                runInboxRequest { api ->
-                    val day = today()
-                    records = try {
-                        withContext(io) { api.listDay(day) }
-                    } catch (error: IOException) {
-                        if (!error.isInterruptedInboxRead()) throw error
-                        delay(300L)
-                        withContext(io) { api.listDay(day) }
+                val (date, result) = readJournal {
+                    val first = api.readJournalDay(requested)
+                    val correctDay = if (followToday) today(first.zone) else requested
+                    if (correctDay == requested) requested to first
+                    else correctDay to api.readJournalDay(correctDay).also {
+                        if (it.zone != first.zone) throw ProtocolException("The journal timezone changed during refresh.")
+                    }
+                }
+                zone = result.zone
+                loadedDay = date
+                loadedRecords = result.items
+                journalProblem = null
+            } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
+                if (error is CaptureApiException && error.status in listOf(401, 403)) {
+                    clearJournal()
+                    cancelEdit()
+                    journalProblem = JournalProblem.AUTH
+                } else if (journalProblem != JournalProblem.AUTH) {
+                    journalProblem = when (error) {
+                        is CaptureApiException -> JournalProblem.UNAVAILABLE
+                        is ProtocolException, is SSLException -> JournalProblem.UNVERIFIED
+                        else -> JournalProblem.OFFLINE
                     }
                 }
             } finally {
-                busy = false
+                // A cancelled read may unwind after another day or connection has started loading.
+                if (currentCoroutineContext()[Job] == journalRefresh || journalRefresh == null) journalLoading = false
             }
         }
     }
 
-    fun cancelInboxRefresh() {
-        inboxRefresh?.cancel()
-        inboxRefresh = null
+    private suspend fun readJournal(read: () -> Pair<LocalDate, JournalDay>): Pair<LocalDate, JournalDay> =
+        try {
+            withContext(io) { read() }
+        } catch (error: IOException) {
+            if (!error.isInterruptedRead()) throw error
+            delay(300L)
+            withContext(io) { read() }
+        }
+
+    private fun clearJournal() {
+        loadedRecords = null
+        loadedDay = null
+    }
+
+    private fun lockJournal() {
+        cancelJournalRefresh()
+        clearJournal()
+        cancelEdit()
+        journalProblem = JournalProblem.AUTH
+    }
+
+    private fun cancelJournalRefresh() {
+        journalRefresh?.cancel()
+        journalRefresh = null
+        journalLoading = false
     }
 
     fun startEdit(record: MemoryRecord) {
-        if (edit?.id != record.id) edit = InboxEdit(record.id, record.displayText)
-        inboxError = null
+        if (journalLoading || journalProblem != null || records?.contains(record) != true) return
+        if (edit?.id != record.id) edit = EntryEdit(record.id, record.displayText)
+        editError = null
     }
 
     fun changeEdit(text: String) {
@@ -304,38 +431,30 @@ internal class MobileWorkspace(
 
     fun cancelEdit() {
         edit = null
-        inboxError = null
+        editError = null
     }
 
-    fun saveEdit(record: MemoryRecord) = inboxRequest { api ->
-        val text = edit?.takeIf { it.id == record.id }?.text?.takeIf(::validText) ?: return@inboxRequest
+    fun saveEdit(record: MemoryRecord) = work {
+        val api = client ?: return@work
+        if (journalLoading || journalProblem != null || records?.contains(record) != true) return@work
+        val text = edit?.takeIf { it.id == record.id }?.text?.takeIf(::validText) ?: return@work
         val attempt = revisionAttempt?.takeIf { it.memoryId == record.id && it.text == text && it.version == record.version }
             ?: RevisionAttempt(record.id, UUID.randomUUID(), text, record.version)
         revisionAttempt = attempt
-        val updated = withContext(io) { api.revise(record, attempt.revisionId, text) }
-        records = records?.map { if (it.id == record.id) updated else it }
-        edit = null
-        revisionAttempt = null
-    }
-
-    fun clearInboxError() { inboxError = null }
-
-    private fun inboxRequest(action: suspend (CaptureApi) -> Unit) = work {
-        runInboxRequest(action)
-    }
-
-    private suspend fun runInboxRequest(action: suspend (CaptureApi) -> Unit) {
-        val api = client ?: return
-        inboxError = null
+        editError = null
         try {
-            action(api)
+            val updated = withContext(io) { api.revise(record, attempt.revisionId, text) }
+            loadedRecords = loadedRecords?.map { if (it.id == record.id && it.version <= updated.version) updated else it }
+            edit = null
+            revisionAttempt = null
         } catch (error: IOException) {
             currentCoroutineContext().ensureActive()
-            inboxError = apiMessage(error)
+            if (error is CaptureApiException && error.status in listOf(401, 403)) lockJournal()
+            else editError = apiMessage(error)
         }
     }
 
-    private fun IOException.isInterruptedInboxRead(): Boolean = when (this) {
+    private fun IOException.isInterruptedRead(): Boolean = when (this) {
         is CaptureApiException, is ProtocolException, is SSLException -> false
         else -> generateSequence<Throwable>(this) { it.cause }.any { cause ->
             cause is SocketException || cause is InterruptedIOException || cause is EOFException
@@ -345,12 +464,6 @@ internal class MobileWorkspace(
     private fun apiMessage(error: IOException): String {
         if (error is CaptureApiException) {
             return when (error.status) {
-                401, 403 -> {
-                    records = null
-                    edit = null
-                    if (error.status == 401) "Access denied. Update the phone device token in Connection."
-                    else "Access denied. This operation requires phone access."
-                }
                 404 -> "This entry is no longer in the journal. Refresh to update the list."
                 409 -> when (error.detail) {
                     "revision_conflict" -> "This entry changed elsewhere. Refresh to load the latest version."
@@ -375,13 +488,17 @@ internal class MobileWorkspace(
         }
     }
 
-    private suspend fun queueAction(message: String, action: suspend () -> Unit) {
+    private suspend fun queueAction(
+        message: String,
+        report: (String) -> Unit = { captureStatus = it },
+        action: suspend () -> Unit,
+    ) {
         try {
             action()
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            captureStatus = message
+            report(message)
         }
     }
 

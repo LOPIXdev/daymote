@@ -83,7 +83,9 @@ class CaptureApiTest {
             server.enqueue(MockResponse().setBody(page(listOf(record(payload, note = "Kept note")), "next.page")))
             server.enqueue(MockResponse().setBody(page(listOf(record(second)), null)))
             val api = api(server)
-            val day = api.listDay(LocalDate.parse("2026-11-28"))
+            val journal = api.readJournalDay(LocalDate.parse("2026-11-28"))
+            assertEquals("Europe/Istanbul", journal.zone.id)
+            val day = journal.items
             assertEquals(listOf(payload.id, second.id), day.map(MemoryRecord::id))
             assertEquals("/api/v1/memories?day=2026-11-28&limit=100", server.takeRequest().path)
             assertEquals("/api/v1/memories?day=2026-11-28&limit=100&cursor=next.page", server.takeRequest().path)
@@ -110,6 +112,21 @@ class CaptureApiTest {
             assertThrows(ProtocolException::class.java) { api.revise(current, revisionId, "Edited") }
             server.enqueue(MockResponse().setBody(page(emptyList(), null, day = "2026-11-27")))
             assertThrows(ProtocolException::class.java) { api.listDay(LocalDate.parse("2026-11-28")) }
+        }
+    }
+
+    @Test
+    fun `journal reads reject invalid and inconsistent zones`() {
+        MockWebServer().use { server ->
+            val day = LocalDate.parse("2026-11-28")
+            val api = api(server)
+            server.enqueue(MockResponse().setBody(page(emptyList(), null).replace("Europe/Istanbul", "Invalid/Zone")))
+            assertThrows(ProtocolException::class.java) { api.readJournalDay(day) }
+
+            server.enqueue(MockResponse().setBody(page(emptyList(), "next.page")))
+            server.enqueue(MockResponse().setBody(page(emptyList(), null).replace("Europe/Istanbul", "UTC")))
+            assertThrows(ProtocolException::class.java) { api.readJournalDay(day) }
+            assertEquals(3, server.requestCount)
         }
     }
 

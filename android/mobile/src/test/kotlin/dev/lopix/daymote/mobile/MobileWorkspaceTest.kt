@@ -11,9 +11,11 @@ import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.FakeOutbox
 import dev.lopix.daymote.nativecapture.QueueFailure
 import dev.lopix.daymote.nativecapture.QueueSnapshot
+import dev.lopix.daymote.nativecapture.QueuedCapture
 import java.io.IOException
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -74,9 +76,36 @@ class MobileWorkspaceTest {
             assertEquals("Saved on device · Pending", model.captureStatus)
             assertEquals("", model.editor.text)
             assertEquals(0, server.requestCount)
+            outbox.publish(owner, QueueSnapshot(pending = model.pending, lastSynced = UUID.randomUUID()))
+            advanceUntilIdle()
+            assertEquals("Saved on device · Pending", model.captureStatus)
             outbox.publish(owner, QueueSnapshot(lastSynced = saved.id))
             advanceUntilIdle()
             assertEquals("Synced", model.captureStatus)
+        }
+    }
+
+    @Test
+    fun `untouched continuation joins raw segments without a revision and rejects an oversized round`() = runTest {
+        exercise { model, _, _ ->
+            val first = checkNotNull(model.beginVoice(SpeechEngine.ON_DEVICE, SpeechLanguage.TURKISH))
+            model.voiceResult(first.round, "İlk")
+            val second = checkNotNull(model.beginVoice(SpeechEngine.ON_DEVICE, SpeechLanguage.TURKISH))
+            model.voiceResult(second.round, "İkinci")
+            val accepted = model.editor
+            assertEquals("İlk\nİkinci", accepted.text)
+            assertNull(accepted.payload()?.initialReview)
+            val extra = checkNotNull(model.beginVoice(SpeechEngine.ON_DEVICE, SpeechLanguage.TURKISH))
+            model.voiceResult(extra.round, "a".repeat(10_000))
+            assertEquals(accepted, model.editor)
+            assertTrue(model.voiceError.orEmpty().contains("10,000"))
+
+            model.changeText("")
+            val resumed = checkNotNull(model.beginVoice(SpeechEngine.SYSTEM, SpeechLanguage.TURKISH))
+            model.voiceResult(resumed.round, "Üçüncü")
+            assertEquals(listOf("İlk", "İkinci", "Üçüncü"), model.editor.segments)
+            assertEquals("Üçüncü", model.editor.payload()?.initialReview?.text)
+            assertEquals(first.draft, model.editor.draft)
         }
     }
 
@@ -212,8 +241,11 @@ class MobileWorkspaceTest {
             model.voiceResult(attempt.round, "Delayed final")
             assertNull(model.editor.payload())
             val denied = checkNotNull(model.beginVoice(SpeechEngine.SYSTEM, SpeechLanguage.SYSTEM))
-            model.voiceFailed(denied.round, "Permission denied")
-            assertEquals("Permission denied", model.voiceError)
+            model.microphoneDenied(denied.round)
+            assertTrue(model.voiceError.orEmpty().contains("Microphone access"))
+            model.voiceUnavailable()
+            assertTrue(model.voiceError.orEmpty().contains("recognition is unavailable"))
+            assertNull(model.editor.payload())
             val empty = checkNotNull(model.beginVoice(SpeechEngine.ON_DEVICE, SpeechLanguage.SYSTEM))
             model.voicePartial(empty.round, "Unfinished")
             model.voiceResult(empty.round, null)
@@ -226,6 +258,104 @@ class MobileWorkspaceTest {
             model.voiceFailed(fresh.round, "Canceled")
             assertNull(model.editor.draft)
             assertEquals(0, server.requestCount)
+        }
+    }
+
+    @Test
+    fun `connection changes cannot reroute a failed draft or a stale discard`() = runTest {
+        exercise { model, _, outbox ->
+            val url = checkNotNull(model.url)
+            model.changeText(raw)
+            val draft = checkNotNull(model.editor.draft)
+            outbox.enqueueError = IOException("fixture")
+            model.saveDraft()
+            advanceUntilIdle()
+            outbox.enqueueError = null
+
+            model.saveConnection(url, foreignToken)
+            advanceUntilIdle()
+            assertTrue(model.draftLocked)
+            model.saveDraft()
+            advanceUntilIdle()
+            assertTrue(model.pending.isEmpty())
+            assertEquals(draft, model.editor.draft)
+            val oldVersion = model.connectionVersion
+
+            model.saveConnection(url, token)
+            advanceUntilIdle()
+            assertFalse(model.draftLocked)
+            model.saveDraft()
+            advanceUntilIdle()
+            assertEquals(draft.id, model.pending.single().payload.id)
+            model.discardPending(draft.id, oldVersion)
+            advanceUntilIdle()
+            assertEquals(draft.id, model.pending.single().payload.id)
+            model.retryPending()
+            advanceUntilIdle()
+            assertEquals(DeviceConnection(url, token, true).scope, outbox.lastRetriedScope)
+        }
+    }
+
+    @Test
+    fun `Today discovers the server date then previous day uses a bounded authenticated request`() = runTest {
+        val utcFixture = Instant.parse("2026-11-29T09:00:00Z")
+        val pacific = ZoneId.of("Pacific/Honolulu")
+        exercise(today = { utcFixture.atZone(it).toLocalDate() }) { model, server, _ ->
+            val yesterday = day.minusDays(1)
+            server.enqueue(response(200, page(journalZone = pacific.id)))
+            server.enqueue(response(200, page(journalZone = pacific.id, date = yesterday)))
+            model.openJournal()
+            assertTrue(model.journalLoading)
+            advanceUntilIdle()
+            assertEquals(pacific, model.zone)
+            assertEquals(yesterday, model.day)
+            assertTrue(model.records?.isEmpty() == true)
+            assertFalse(model.journalLoading)
+            assertEquals(dayPath, server.takeRequest().path)
+            val corrected = server.takeRequest()
+            assertEquals("/api/v1/memories?day=$yesterday&limit=100", corrected.path)
+            assertEquals("Bearer $token", corrected.getHeader("Authorization"))
+
+            val previousDay = yesterday.minusDays(1)
+            server.enqueue(response(200, page(journalZone = pacific.id, date = previousDay)))
+            model.moveDay(-1)
+            assertNull(model.records)
+            advanceUntilIdle()
+            assertEquals(previousDay, model.day)
+            assertEquals("/api/v1/memories?day=$previousDay&limit=100", server.takeRequest().path)
+            assertFalse(model.isToday)
+        }
+    }
+
+    @Test
+    fun `queue authorization failure locks a loaded day and discard only affects the selected local copy`() = runTest {
+        exercise { model, server, outbox ->
+            server.enqueue(response(200, page(record())))
+            model.refreshJournal()
+            advanceUntilIdle()
+            val remote = checkNotNull(model.records).single()
+            model.startEdit(remote)
+            val owner = DeviceConnection(checkNotNull(model.url), token, true)
+            val first = QueuedCapture(CaptureDraft(id, captureTime).text(CaptureSource.ANDROID, raw), QueueFailure.AUTH)
+            val second = QueuedCapture(CaptureDraft(UUID.randomUUID(), captureTime).text(CaptureSource.ANDROID, "Another pending entry"))
+            outbox.publish(owner, QueueSnapshot(listOf(first, second)))
+            advanceUntilIdle()
+            assertNull(model.records)
+            assertNull(model.edit)
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+            assertEquals(listOf(first, second), model.pending)
+
+            model.discardPending(first.payload.id, model.connectionVersion)
+            advanceUntilIdle()
+            assertEquals(listOf(second), model.pending)
+            assertEquals("Pending copy discarded.", model.queueStatus)
+            assertEquals(1, server.requestCount)
+
+            server.enqueue(response(200, page(record())))
+            model.refreshJournal()
+            advanceUntilIdle()
+            assertEquals(remote, model.records?.single())
+            assertNull(model.journalProblem)
         }
     }
 
@@ -259,17 +389,17 @@ class MobileWorkspaceTest {
     }
 
     @Test
-    fun `first inbox GET recovers from a disconnected response within one refresh`() = runTest {
+    fun `first journal GET recovers from a disconnected response within one refresh`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(disconnect())
             server.enqueue(response(200, page(record())))
 
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
 
             assertEquals(2, server.requestCount)
             assertEquals(id, model.records?.single()?.id)
-            assertNull(model.inboxError)
+            assertNull(model.journalProblem)
             assertFalse(model.busy)
             repeat(2) {
                 val request = server.takeRequest()
@@ -280,54 +410,54 @@ class MobileWorkspaceTest {
     }
 
     @Test
-    fun `two broken inbox responses keep same connection records and show a refresh error`() = runTest {
+    fun `two broken journal responses keep same connection records and show a refresh error`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(response(200, page(record())))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             val previous = checkNotNull(model.records)
 
             repeat(2) { server.enqueue(disconnect()) }
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(3, server.requestCount)
             assertEquals(previous, model.records)
-            assertEquals("Could not reach the API. Check your connection and try again.", model.inboxError)
+            assertEquals(JournalProblem.OFFLINE, model.journalProblem)
             assertFalse(model.busy)
 
             server.enqueue(response(200, page()))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(4, server.requestCount)
             assertTrue(checkNotNull(model.records).isEmpty())
-            assertNull(model.inboxError)
+            assertNull(model.journalProblem)
         }
     }
 
     @Test
-    fun `leaving inbox cancels the scheduled retry before changing credentials`() = runTest {
+    fun `leaving Today cancels the scheduled retry before changing credentials`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(response(200, page(record())))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(id, model.records?.single()?.id)
 
             server.enqueue(disconnect())
             server.enqueue(response(200, page()))
-            model.refreshInbox()
+            model.refreshJournal()
             runCurrent()
             assertEquals(2, server.requestCount)
-            assertTrue(model.busy)
-            model.cancelInboxRefresh()
+            assertTrue(model.journalLoading)
+            model.closeJournal()
             advanceUntilIdle()
             assertEquals(2, server.requestCount)
-            assertFalse(model.busy)
+            assertFalse(model.journalLoading)
 
             model.saveConnection(checkNotNull(model.url), foreignToken)
             advanceUntilIdle()
             assertNull(model.records)
-            assertNull(model.inboxError)
-            model.refreshInbox()
+            assertNull(model.journalProblem)
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(3, server.requestCount)
             assertTrue(checkNotNull(model.records).isEmpty())
@@ -338,30 +468,36 @@ class MobileWorkspaceTest {
     fun `invalid responses are not retried and an auth rejection clears previous records`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(response(200, page(record())))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
 
             server.enqueue(response(200, "invalid JSON"))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(2, server.requestCount)
             assertEquals(id, model.records?.single()?.id)
-            assertTrue(model.inboxError.orEmpty().startsWith("Could not verify"))
+            assertEquals(JournalProblem.UNVERIFIED, model.journalProblem)
 
             server.enqueue(response(422, """{"detail":"invalid_request"}"""))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(3, server.requestCount)
             assertEquals(id, model.records?.single()?.id)
 
-            model.startEdit(checkNotNull(model.records).single())
             server.enqueue(response(401, """{"detail":"unauthorized"}"""))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             assertEquals(4, server.requestCount)
             assertNull(model.records)
             assertNull(model.edit)
-            assertTrue(model.inboxError.orEmpty().startsWith("Access denied"))
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
+
+            server.enqueue(response(403, """{"detail":"insufficient_scope"}"""))
+            model.refreshJournal()
+            advanceUntilIdle()
+            assertEquals(5, server.requestCount)
+            assertNull(model.records)
+            assertEquals(JournalProblem.AUTH, model.journalProblem)
         }
     }
 
@@ -369,7 +505,7 @@ class MobileWorkspaceTest {
     fun `revision keeps the original, retries with the same ID after a lost reply and reports stale versions`() = runTest {
         exercise { model, server, _ ->
             server.enqueue(response(200, page(record(note = "Kept note"))))
-            model.refreshInbox()
+            model.refreshJournal()
             advanceUntilIdle()
             val original = checkNotNull(model.records).single()
             model.startEdit(original)
@@ -382,7 +518,7 @@ class MobileWorkspaceTest {
             assertEquals(3, server.requestCount)
             assertEquals("Edited", model.edit?.text)
             assertEquals(original, model.records?.single())
-            assertEquals("Could not reach the API. Check your connection and try again.", model.inboxError)
+            assertEquals("Could not reach the API. Check your connection and try again.", model.editError)
 
             assertEquals("GET", server.takeRequest().method)
             val firstWrite = server.takeRequest()
@@ -404,27 +540,35 @@ class MobileWorkspaceTest {
             assertEquals(firstWrite.path, retry.path)
             assertEquals(revisionId, Json.parseToJsonElement(retry.body.readUtf8()).jsonObject.getValue("id").jsonPrimitive.content)
 
-            model.startEdit(original)
+            model.startEdit(updated)
             model.changeEdit("Stale")
             server.enqueue(response(409, """{"detail":"revision_conflict"}"""))
             server.enqueue(response(404, """{"detail":"revision_not_found"}"""))
-            model.saveEdit(original)
+            model.saveEdit(updated)
             advanceUntilIdle()
-            assertEquals("This entry changed elsewhere. Refresh to load the latest version.", model.inboxError)
+            assertEquals("This entry changed elsewhere. Refresh to load the latest version.", model.editError)
             assertEquals("Stale", model.edit?.text)
             assertEquals(updated, model.records?.single())
         }
     }
 
     @Test
-    fun `micro sessions match the web boundary and use Istanbul time`() {
+    fun `day rows replace pending duplicates and sort by capture instant then UUID`() {
         val latest = item("00000000-0000-0000-0000-000000000002", captureTime)
         val tie = item("00000000-0000-0000-0000-000000000001", captureTime)
-        val exactlyTen = item("00000000-0000-0000-0000-000000000003", captureTime.minusSeconds(600))
-        val justOver = item("00000000-0000-0000-0000-000000000004", captureTime.minusSeconds(1200).minusNanos(1000))
-        assertEquals(listOf(listOf(tie, latest, exactlyTen), listOf(justOver)),
-            inboxSessions(listOf(justOver, exactlyTen, latest, tie)))
-        assertEquals("29 Nov 2026, 14:06", displayTime(captureTime))
+        val earlier = item("00000000-0000-0000-0000-000000000003", captureTime.minusSeconds(1))
+            .copy(receivedAt = captureTime.plusSeconds(600))
+        val pending = QueuedCapture(CaptureDraft(latest.id, captureTime).text(CaptureSource.ANDROID, raw))
+        val otherDay = QueuedCapture(CaptureDraft(UUID.randomUUID(), captureTime.minusSeconds(86400)).text(CaptureSource.ANDROID, raw))
+        val remote = listOf(latest, tie, earlier)
+        val expected = listOf(earlier.id, tie.id, latest.id)
+        val entries = timelineEntries(day, defaultJournalZone, remote, listOf(pending, otherDay))
+        assertEquals(expected, entries.map { it.id })
+        assertEquals(TimelineEntry.Pending(pending), entries.last())
+        val acknowledged = timelineEntries(day, defaultJournalZone, remote, listOf(otherDay))
+        assertEquals(expected, acknowledged.map { it.id })
+        assertEquals(TimelineEntry.Saved(latest), acknowledged.last())
+        assertEquals("29 Nov 2026, 14:06", displayTime(captureTime, defaultJournalZone))
     }
 
     @Test
@@ -437,6 +581,7 @@ class MobileWorkspaceTest {
     }
 
     private suspend fun TestScope.exercise(
+        today: (ZoneId) -> LocalDate = { day },
         test: suspend TestScope.(MobileWorkspace, MockWebServer, FakeOutbox) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -454,7 +599,7 @@ class MobileWorkspaceTest {
             val model = MobileWorkspace(store, outbox, allowDebugHttp = true, io = dispatcher, beginDraft = {
                 val offset = draftsStarted++
                 CaptureDraft(UUID(id.mostSignificantBits, id.leastSignificantBits + offset), captureTime.plusSeconds(offset))
-            }, today = { day })
+            }, today = today)
             try {
                 advanceUntilIdle()
                 test(model, server, outbox)
@@ -479,8 +624,8 @@ class MobileWorkspaceTest {
         }
     """.trimIndent()
 
-    private fun page(vararg items: String) =
-        """{"journal_zone":"Europe/Istanbul","from_day":"$day","to_day":"$day","items":[${items.joinToString(",")}],"next_cursor":null}"""
+    private fun page(vararg items: String, journalZone: String = "Europe/Istanbul", date: LocalDate = day) =
+        """{"journal_zone":"$journalZone","from_day":"$date","to_day":"$date","items":[${items.joinToString(",")}],"next_cursor":null}"""
 
     private fun revision(revisionId: String, text: String, note: String?) = """
         {"id":"$revisionId","kind":"manual","provenance":"owner_manual","input_version":0,"source_revision_id":null,

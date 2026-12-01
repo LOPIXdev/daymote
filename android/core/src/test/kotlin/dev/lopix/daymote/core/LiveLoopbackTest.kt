@@ -76,7 +76,9 @@ class LiveLoopbackTest {
         assertEquals(web.getValue("original_text").jsonPrimitive.content, fromPhone.originalText)
         assertEquals(Triple(CaptureSource.WEB, CaptureMethod.TEXT, web.getValue("received_at").jsonPrimitive.content),
             Triple(fromPhone.source, fromPhone.captureMethod, fromPhone.receivedAt.toString().let { stamp(it) }))
-        assertTrue(phone.listDay(day).any { it == fromPhone })
+        val journal = phone.readJournalDay(day)
+        assertEquals("Europe/Istanbul", journal.zone.id)
+        assertTrue(journal.items.any { it == fromPhone })
 
         // Capture-only creates with exact accepted segments and an idempotent receipt, without any read access.
         val dictation = CaptureDraft(UUID.randomUUID(), Instant.parse(text("capture_at")))

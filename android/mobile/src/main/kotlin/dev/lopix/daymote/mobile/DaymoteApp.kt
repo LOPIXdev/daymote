@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
@@ -26,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
@@ -37,13 +39,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,10 +59,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import java.util.UUID
-import kotlinx.coroutines.flow.first
 import dev.lopix.daymote.nativecapture.QueuedCapture
 
-private val dropColors = lightColorScheme(
+private val daymoteColors = lightColorScheme(
     primary = Color(0xFF354C3C), onPrimary = Color.White,
     secondaryContainer = Color(0xFFE5ECDA), onSecondaryContainer = Color(0xFF354C3C),
     background = Color(0xFFF7F7F0), onBackground = Color(0xFF242E26),
@@ -69,7 +70,8 @@ private val dropColors = lightColorScheme(
     outline = Color(0xFF737E70), outlineVariant = Color(0xFFD7DBCE), error = Color(0xFF8A3326),
 )
 
-private enum class Page(val title: String) { CAPTURE("Capture"), INBOX("Inbox"), CONNECTION("Connection") }
+private enum class Page(val title: String) { CAPTURE("Capture"), TODAY("Today"), CONNECTION("Connection") }
+private enum class CaptureMode(val title: String) { TEXT("Text"), DICTATION("Dictation") }
 
 @Composable
 internal fun DaymoteApp(
@@ -79,61 +81,78 @@ internal fun DaymoteApp(
     cancelSpeech: () -> Unit,
     speechLanguage: SpeechLanguage,
     chooseSpeechLanguage: (SpeechLanguage) -> Unit,
+    protectConnection: (Boolean) -> Unit,
 ) {
     var page by rememberSaveable { mutableStateOf(Page.CAPTURE) }
-    var selected by remember { mutableStateOf<UUID?>(null) }
+    var selected by remember(workspace.connectionVersion, workspace.day) { mutableStateOf<UUID?>(null) }
     val focus = LocalFocusManager.current
     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
     val copy: (String) -> Unit = { text ->
-        val clip = ClipData.newPlainText("Drop", text)
+        val clip = ClipData.newPlainText("Daymote entry", text)
         clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
         clipboard?.setPrimaryClip(clip)
     }
     val open: (Page) -> Unit = {
         if (it != page) {
-            if (page == Page.INBOX) workspace.cancelInboxRefresh()
+            selected = null
             cancelSpeech()
             focus.clearFocus()
             page = it
-        } else if (it == Page.INBOX) {
+        } else if (it == Page.TODAY) {
             selected = null
+            workspace.cancelEdit()
+            workspace.selectToday()
         }
     }
     BackHandler(page != Page.CAPTURE || workspace.voice != null) {
         when {
             workspace.voice != null -> cancelSpeech()
-            page == Page.INBOX && selected != null -> selected = null
+            page == Page.TODAY && selected != null -> {
+                selected = null
+                workspace.cancelEdit()
+            }
             else -> open(Page.CAPTURE)
         }
     }
-    LaunchedEffect(page, workspace.url, workspace.lastSynced) {
-        if (page == Page.INBOX && workspace.url != null) {
-            snapshotFlow { workspace.busy }.first { !it }
-            workspace.refreshInbox()
+    LaunchedEffect(workspace.journalProblem) {
+        if (workspace.journalProblem == JournalProblem.AUTH) selected = null
+    }
+    val activePage = page
+    DisposableEffect(activePage) {
+        if (activePage == Page.TODAY) workspace.openJournal()
+        if (activePage == Page.CONNECTION) protectConnection(true)
+        onDispose {
+            if (activePage == Page.TODAY) workspace.closeJournal()
+            if (activePage == Page.CONNECTION) protectConnection(false)
         }
     }
 
-    MaterialTheme(colorScheme = dropColors) {
+    MaterialTheme(colorScheme = daymoteColors) {
         Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 Column(Modifier.widthIn(max = 720.dp).fillMaxSize().safeDrawingPadding().imePadding()) {
                     Text("Daymote", modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                         style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
-                    TabRow(selectedTabIndex = page.ordinal, containerColor = MaterialTheme.colorScheme.background) {
-                        Page.entries.forEach { tab ->
-                            Tab(selected = tab == page, onClick = { open(tab) }, text = { Text(tab.title) })
-                        }
-                    }
+                    ShellTabs(Page.entries.map { it.title }, page.ordinal) { open(Page.entries[it]) }
                     when (page) {
                         Page.CAPTURE -> CapturePane(workspace, onConnect = { open(Page.CONNECTION) }, startSpeech = {
                             focus.clearFocus()
                             startSpeech(it)
                         }, finishSpeech, cancelSpeech, speechLanguage, chooseSpeechLanguage, copy)
-                        Page.INBOX -> InboxPane(workspace, selected, { selected = it }, { open(Page.CONNECTION) }, copy)
+                        Page.TODAY -> TodayPane(workspace, selected, { selected = it }, { open(Page.CONNECTION) }, copy)
                         Page.CONNECTION -> ConnectionPane(workspace)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ShellTabs(labels: List<String>, current: Int, select: (Int) -> Unit) {
+    TabRow(selectedTabIndex = current, containerColor = MaterialTheme.colorScheme.background) {
+        labels.forEachIndexed { index, label ->
+            Tab(selected = index == current, onClick = { select(index) }, text = { Text(label) })
         }
     }
 }
@@ -152,13 +171,35 @@ private fun CapturePane(
 ) {
     var confirmClear by remember { mutableStateOf(false) }
     var chooseLanguage by remember { mutableStateOf(false) }
+    var preferredMode by rememberSaveable { mutableStateOf(CaptureMode.TEXT) }
     val editor = workspace.editor
     val voice = workspace.voice
+    val mode = when {
+        voice != null || editor.original != null -> CaptureMode.DICTATION
+        editor.text.isNotEmpty() -> CaptureMode.TEXT
+        else -> preferredMode
+    }
+    val locked = workspace.draftLocked
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        SectionTitle(if (editor.original == null) "Capture a thought" else "Review transcript")
-        DropPanel {
-            if (voice != null) {
+        SectionTitle("Capture a thought")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            CaptureMode.entries.forEach { input ->
+                FilterChip(
+                    selected = mode == input,
+                    onClick = { preferredMode = input },
+                    label = { Text(input.title) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    enabled = !workspace.busy && !locked && voice == null &&
+                        (editor.text.isEmpty() && editor.original == null || mode == input),
+                )
+            }
+        }
+        EntryPanel {
+            if (locked) {
+                StatusText("This draft belongs to another connection. Restore that connection to continue.", error = true)
+                TextButton(onClick = { confirmClear = true }, enabled = !workspace.busy) { Text("Clear draft") }
+            } else if (voice != null) {
                 StatusText(voice.phase.label)
                 if (voice.engine == SpeechEngine.SYSTEM) Text("System speech may use the network.")
                 voice.partial?.let { Text(it, style = MaterialTheme.typography.bodyLarge) }
@@ -167,23 +208,29 @@ private fun CapturePane(
                     TextButton(onClick = cancelSpeech) { Text("Cancel speech") }
                 }
             } else {
-                editor.original?.let { DropText("First transcript", it) }
+                editor.original?.let { EntryText("Original transcript", it) }
                 val invalid = editor.text.isNotEmpty() && !validText(editor.text)
-                OutlinedTextField(
-                    value = editor.text, onValueChange = workspace::changeText,
-                    modifier = Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
-                    enabled = !workspace.busy,
-                    label = { Text(if (editor.original == null) "Your thought" else "Display text") },
-                    isError = invalid,
-                    supportingText = if (invalid) ({ Text("Enter 1–10,000 characters with some text.") }) else null,
-                )
+                if (mode == CaptureMode.TEXT || editor.original != null) {
+                    OutlinedTextField(
+                        value = editor.text, onValueChange = workspace::changeText,
+                        modifier = Modifier.fillMaxWidth(), minLines = 3, maxLines = 8,
+                        enabled = !workspace.busy,
+                        label = { Text(if (mode == CaptureMode.TEXT) "Your thought" else "Reviewed text") },
+                        isError = invalid,
+                        supportingText = if (invalid) ({ Text("Enter 1–10,000 characters with some text.") }) else null,
+                    )
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = workspace::saveDraft, enabled = !workspace.busy && editor.payload() != null) {
-                        Text("Save drop")
+                    if (mode == CaptureMode.TEXT || editor.original != null) {
+                        Button(onClick = workspace::saveDraft, enabled = !workspace.busy && editor.payload() != null) {
+                            Text("Save entry")
+                        }
                     }
-                    if (editor.canSpeak) {
-                        OutlinedButton(onClick = { startSpeech(false) }, enabled = !workspace.busy) {
-                            Text(if (editor.original == null) "Speak" else "Continue speaking")
+                    if (mode == CaptureMode.DICTATION && editor.canSpeak) {
+                        if (editor.original == null) {
+                            Button(onClick = { startSpeech(false) }, enabled = !workspace.busy) { Text("Start dictation") }
+                        } else {
+                            OutlinedButton(onClick = { startSpeech(false) }, enabled = !workspace.busy) { Text("Continue dictation") }
                         }
                         if (workspace.offerSystemSpeech) {
                             TextButton(onClick = { startSpeech(true) }, enabled = !workspace.busy) { Text("Use system speech") }
@@ -193,7 +240,7 @@ private fun CapturePane(
                         TextButton(onClick = { confirmClear = true }, enabled = !workspace.busy) { Text("Clear draft") }
                     }
                 }
-                if (editor.canSpeak) {
+                if (mode == CaptureMode.DICTATION) {
                     Box {
                         TextButton(onClick = { chooseLanguage = true }, enabled = !workspace.busy) {
                             Text("Speech language · ${speechLanguage.label}")
@@ -209,14 +256,15 @@ private fun CapturePane(
                     }
                 }
                 if (editor.text.isNotEmpty() || editor.original != null) StatusText("Draft in this session")
-                workspace.voiceError?.let { StatusText(it, error = true) }
+                if (mode == CaptureMode.DICTATION) workspace.voiceError?.let { StatusText(it, error = true) }
             }
             workspace.captureStatus?.let { StatusText(it, error = it.startsWith("Could not")) }
         }
         if (workspace.url == null && !workspace.busy) {
             TextButton(onClick = onConnect) { Text("Set up a connection to sync") }
         }
-        PendingDrops(workspace, copy)
+        workspace.queueStatus?.let { StatusText(it, error = it.startsWith("Could not")) }
+        PendingEntries(workspace, copy)
     }
     if (confirmClear) ConfirmAction("Clear this draft?", "The text in the editor will be cleared.", "Clear draft",
         onDismiss = { confirmClear = false }, onConfirm = { confirmClear = false; workspace.clearDraft() })
@@ -224,33 +272,40 @@ private fun CapturePane(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PendingDrops(workspace: MobileWorkspace, copy: (String) -> Unit) {
+private fun PendingEntries(workspace: MobileWorkspace, copy: (String) -> Unit) {
     if (workspace.pending.isEmpty()) return
-    var discard by remember { mutableStateOf<QueuedCapture?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionTitle("Pending entries")
         if (workspace.pending.any { !it.terminal }) {
             OutlinedButton(onClick = workspace::retryPending, enabled = !workspace.busy) { Text("Retry sync") }
         }
         workspace.pending.forEach { pending ->
-            DropPanel {
-                StatusText(if (pending.error == null) "Pending" else "Sync error", pending.error != null)
-                Text(displayTime(pending.payload.capturedAt), style = MaterialTheme.typography.labelMedium)
-                Text(pending.payload.displayText)
-                pending.error?.let { Text(it) }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { copy(pending.payload.displayText) }) { Text("Copy pending text") }
-                    if (pending.payload.displayText != pending.payload.original) {
-                        TextButton(onClick = { copy(pending.payload.original) }) { Text("Copy original") }
-                    }
-                    TextButton(onClick = { discard = pending }, enabled = !workspace.busy) { Text("Discard pending copy") }
-                }
-            }
+            PendingEntryPanel(workspace, pending, copy)
         }
     }
-    discard?.let { item ->
-        ConfirmAction("Discard this pending copy?", "If the server received it, the entry may still appear in the journal.", "Discard copy",
-            onDismiss = { discard = null }, onConfirm = { discard = null; workspace.discardPending(item.payload.id) })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PendingEntryPanel(workspace: MobileWorkspace, item: QueuedCapture, copy: (String) -> Unit) {
+    val version = workspace.connectionVersion
+    var discard by remember(item.payload.id, version) { mutableStateOf(false) }
+    EntryPanel {
+        StatusText(if (item.error == null) "Pending" else "Needs attention", item.error != null)
+        Text(displayTime(item.payload.capturedAt, workspace.zone), style = MaterialTheme.typography.labelMedium)
+        Text(item.payload.displayText)
+        item.error?.let { Text(it) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { copy(item.payload.displayText) }) { Text("Copy pending text") }
+            if (item.payload.displayText != item.payload.original) {
+                TextButton(onClick = { copy(item.payload.original) }) { Text("Copy original") }
+            }
+            TextButton(onClick = { discard = true }, enabled = !workspace.busy) { Text("Discard pending copy") }
+        }
+    }
+    if (discard) {
+        ConfirmAction("Discard this pending copy?", "An entry already received by Daymote stays in the journal.", "Discard copy",
+            onDismiss = { discard = false }, onConfirm = { discard = false; workspace.discardPending(item.payload.id, version) })
     }
 }
 
@@ -262,9 +317,9 @@ private fun ConnectionPane(workspace: MobileWorkspace) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         SectionTitle("Connection")
-        DropPanel {
+        EntryPanel {
             Text("Use the API URL and phone device token issued by your Daymote administrator.")
-            Text("Pending drops are kept for the same Daymote workspace and API URL.")
+            Text("Pending entries stay with their Daymote workspace and API URL.")
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !workspace.busy,
                 label = { Text("API URL") }, placeholder = { Text("https://example.com/api/v1") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
@@ -285,7 +340,7 @@ private fun ConnectionPane(workspace: MobileWorkspace) {
 }
 
 @Composable
-internal fun DropPanel(content: @Composable ColumnScope.() -> Unit) {
+internal fun EntryPanel(content: @Composable ColumnScope.() -> Unit) {
     OutlinedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
@@ -302,7 +357,7 @@ internal fun SectionTitle(title: String) {
 }
 
 @Composable
-internal fun DropText(label: String, content: String) {
+internal fun EntryText(label: String, content: String) {
     Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Text(content, style = MaterialTheme.typography.bodyLarge)
 }

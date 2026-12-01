@@ -58,6 +58,19 @@ def wait_ready(base):
     raise RuntimeError(f"Live API did not start on port {PORT}.")
 
 
+def stop_server(server: subprocess.Popen) -> None:
+    if server.poll() is None:
+        if os.name == "nt":
+            # A Windows venv launcher can leave its child interpreter running after terminate().
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(server.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=True,
+            )
+        else:
+            server.terminate()
+    server.wait(10)
+
+
 def main(gradle_command: list[str]) -> int:
     if not gradle_command:
         print(__doc__)
@@ -138,8 +151,7 @@ def main(gradle_command: list[str]) -> int:
                   "real HTTP, SQLite and private filesystem storage.")
             return 0
         finally:
-            server.terminate()
-            server.wait(10)
+            stop_server(server)
 
 
 if __name__ == "__main__":

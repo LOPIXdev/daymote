@@ -7,6 +7,7 @@ import java.io.IOException
 import java.net.ProtocolException
 import java.time.DateTimeException
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.SerialName
@@ -69,6 +70,8 @@ class CaptureApiConfig(
 
 class CaptureApiException(val status: Int, val detail: String?) :
     IOException("Daymote API returned HTTP $status.")
+
+data class JournalDay(val zone: ZoneId, val items: List<MemoryRecord>)
 
 /**
  * Blocking client for the canonical Memory API. Call from a worker thread and retain the original payload across
@@ -178,20 +181,27 @@ class CaptureApi(private val config: CaptureApiConfig) {
     }
 
     /** Reads every page of one journal day in ascending capture order. */
-    fun listDay(day: LocalDate): List<MemoryRecord> {
+    fun listDay(day: LocalDate): List<MemoryRecord> = readJournalDay(day).items
+
+    fun readJournalDay(day: LocalDate): JournalDay {
         val items = mutableListOf<MemoryRecord>()
         var cursor: String? = null
-        var zone: String? = null
+        var zone: ZoneId? = null
         repeat(MAX_DAY_PAGES) {
             val url = memories.newBuilder().addQueryParameter("day", day.toString()).addQueryParameter("limit", "100")
                 .apply { cursor?.let { addQueryParameter("cursor", it) } }.build()
             val page = decode<MemoryPage>(request(url, "GET", setOf(200)))
-            if (page.fromDay != day.toString() || page.toDay != day.toString() || (zone != null && zone != page.journalZone)) {
+            val pageZone = try {
+                ZoneId.of(page.journalZone)
+            } catch (_: DateTimeException) {
+                throw ProtocolException("Journal page returned an invalid timezone.")
+            }
+            if (page.fromDay != day.toString() || page.toDay != day.toString() || (zone != null && zone != pageZone)) {
                 throw ProtocolException("Journal page did not match the requested day.")
             }
-            zone = page.journalZone
+            zone = pageZone
             items += page.items
-            cursor = page.nextCursor ?: return items
+            cursor = page.nextCursor ?: return JournalDay(pageZone, items)
         }
         throw ProtocolException("Journal day exceeded the client page limit.")
     }

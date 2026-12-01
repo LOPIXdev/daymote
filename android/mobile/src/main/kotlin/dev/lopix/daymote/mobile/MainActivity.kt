@@ -3,6 +3,7 @@ package dev.lopix.daymote.mobile
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -31,7 +32,7 @@ class MainActivity : ComponentActivity() {
         permissionRound = null
         val attempt = workspace.voice?.takeIf { it.round == round } ?: return@registerForActivityResult
         if (granted) speech.start(attempt)
-        else workspace.voiceFailed(attempt.round, "Microphone access is needed to speak. You can type instead.")
+        else workspace.microphoneDenied(attempt.round)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,7 +42,8 @@ class MainActivity : ComponentActivity() {
         speechLanguage = SpeechLanguage.entries.firstOrNull { it.tag == languageTag } ?: SpeechLanguage.SYSTEM
         enableEdgeToEdge()
         setContent {
-            DaymoteApp(workspace, ::startSpeech, speech::finish, ::cancelSpeech, speechLanguage, ::chooseSpeechLanguage)
+            DaymoteApp(workspace, ::startSpeech, speech::finish, ::cancelSpeech, speechLanguage,
+                ::chooseSpeechLanguage, ::protectConnection)
         }
     }
 
@@ -58,6 +60,12 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         lifecycleScope.launch { runtime.resume() }
+        workspace.refreshJournalIfVisible()
+    }
+
+    private fun protectConnection(protect: Boolean) {
+        if (protect) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     private fun startSpeech(useSystem: Boolean) {

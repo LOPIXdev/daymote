@@ -5,12 +5,13 @@ import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.core.CaptureSource
 import dev.lopix.daymote.core.MemoryCreate
 import dev.lopix.daymote.core.MemoryRecord
-import java.time.Duration
+import dev.lopix.daymote.nativecapture.QueuedCapture
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 
 /** A phone draft. Dictation keeps every accepted recognition segment separately from the editable display text. */
 internal data class CaptureEditor(
@@ -41,26 +42,41 @@ internal fun validText(text: String): Boolean {
     return hasContent
 }
 
-internal val journalZone: ZoneId = ZoneId.of("Europe/Istanbul")
-internal fun journalToday(): LocalDate = LocalDate.now(journalZone)
+internal val defaultJournalZone: ZoneId = ZoneId.of("Europe/Istanbul")
 
 private val captureTime = DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm", Locale.ENGLISH)
-    .withZone(journalZone)
 
-internal fun displayTime(instant: Instant): String = captureTime.format(instant)
+internal fun displayTime(instant: Instant, zone: ZoneId): String = captureTime.withZone(zone).format(instant)
 
-internal fun inboxSessions(records: List<MemoryRecord>): List<List<MemoryRecord>> {
-    val sorted = records.sortedWith(compareByDescending<MemoryRecord> { it.capturedAt }.thenBy { it.id.toString() })
-    val sessions = mutableListOf<MutableList<MemoryRecord>>()
-    var previous: Instant? = null
-    for (record in sorted) {
-        if (previous == null || Duration.between(record.capturedAt, previous) > Duration.ofMinutes(10)) {
-            sessions.add(mutableListOf())
-        }
-        sessions.last().add(record)
-        previous = record.capturedAt
+internal sealed interface TimelineEntry {
+    val id: UUID
+    val capturedAt: Instant
+    val text: String
+
+    data class Saved(val record: MemoryRecord) : TimelineEntry {
+        override val id get() = record.id
+        override val capturedAt get() = record.capturedAt
+        override val text get() = record.displayText
     }
-    return sessions
+
+    data class Pending(val queued: QueuedCapture) : TimelineEntry {
+        override val id get() = queued.payload.id
+        override val capturedAt get() = queued.payload.capturedAt
+        override val text get() = queued.payload.displayText
+    }
+}
+
+internal fun timelineEntries(
+    day: LocalDate,
+    zone: ZoneId,
+    records: List<MemoryRecord>,
+    pending: List<QueuedCapture>,
+): List<TimelineEntry> {
+    val local = pending.filter { it.payload.capturedAt.atZone(zone).toLocalDate() == day }
+    val pendingIds = pending.mapTo(mutableSetOf()) { it.payload.id }
+    return (records.distinctBy { it.id }.filterNot { it.id in pendingIds }.map(TimelineEntry::Saved) +
+        local.map(TimelineEntry::Pending))
+        .sortedWith(compareBy<TimelineEntry> { it.capturedAt }.thenBy { it.id.toString() })
 }
 
 internal fun CaptureSource.label(): String = when (this) {

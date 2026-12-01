@@ -1,0 +1,191 @@
+package dev.lopix.daymote.mobile
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.lopix.daymote.core.MemoryRecord
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
+
+private val dayLabel = DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy", Locale.ENGLISH)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun TodayPane(
+    workspace: MobileWorkspace,
+    selected: UUID?,
+    select: (UUID?) -> Unit,
+    onConnect: () -> Unit,
+    copy: (String) -> Unit,
+) {
+    val day = workspace.day
+    val zone = workspace.zone
+    val records = workspace.records
+    val pending = workspace.pending
+    val entries = remember(day, zone, records, pending) { timelineEntries(day, zone, records.orEmpty(), pending) }
+    val record = (entries.firstOrNull { it.id == selected } as? TimelineEntry.Saved)?.record
+    if (record != null) {
+        EntryDetail(workspace, record, onBack = { workspace.cancelEdit(); select(null) }, copy)
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item { DayNavigation(day, workspace.isToday, workspace) }
+        item { JournalStatus(workspace, onConnect) }
+        workspace.queueStatus?.let { status -> item { StatusText(status, error = status.startsWith("Could not")) } }
+        if (records != null && entries.isEmpty() && !workspace.journalLoading && workspace.journalProblem == null) {
+            item { Text("No entries for this day.") }
+        }
+        if (entries.any { it is TimelineEntry.Pending && !it.queued.terminal }) {
+            item { OutlinedButton(onClick = workspace::retryPending, enabled = !workspace.busy) { Text("Retry sync") } }
+        }
+        items(entries, key = { it.id.toString() }) { entry ->
+            when (entry) {
+                is TimelineEntry.Pending -> PendingEntryPanel(workspace, entry.queued, copy)
+                is TimelineEntry.Saved -> SavedEntryCard(entry.record, zone) { select(entry.id) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DayNavigation(day: LocalDate, isToday: Boolean, workspace: MobileWorkspace) {
+    SectionTitle(if (isToday) "Today" else "Journal day")
+    Text(dayLabel.format(day), style = MaterialTheme.typography.titleMedium)
+    Text(workspace.zone.id, style = MaterialTheme.typography.labelMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { workspace.moveDay(-1) }) { Text("Previous day") }
+        OutlinedButton(onClick = { workspace.moveDay(1) }) { Text("Next day") }
+        if (!isToday) TextButton(onClick = workspace::selectToday) { Text("Go to today") }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun JournalStatus(workspace: MobileWorkspace, onConnect: () -> Unit) {
+    val problem = workspace.journalProblem
+    val canConnect = workspace.url == null || problem == JournalProblem.AUTH
+    Column {
+        if (workspace.journalLoading) StatusText("Loading journal day…")
+        if (problem != null) {
+            StatusText(problem.message, error = true)
+            if (workspace.records != null) StatusText("Showing the last loaded entries for this day.")
+            else if (problem != JournalProblem.AUTH && workspace.pending.isNotEmpty()) StatusText("Only pending entries on this phone are available.")
+        }
+        if (workspace.url == null && !workspace.busy) StatusText("Add a phone connection to load the journal.")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (canConnect && !workspace.busy) {
+                Button(onClick = onConnect) { Text(if (workspace.url == null) "Set up connection" else "Update connection") }
+            }
+            if (workspace.url != null) {
+                TextButton(onClick = workspace::refreshJournal, enabled = !workspace.journalLoading) {
+                    Text(if (problem == null) "Refresh day" else "Retry loading")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedEntryCard(record: MemoryRecord, zone: ZoneId, onClick: () -> Unit) {
+    OutlinedCard(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            RecordMetadata(record, zone)
+            Text(entrySummary(record), style = MaterialTheme.typography.bodyLarge, maxLines = 4, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EntryDetail(workspace: MobileWorkspace, record: MemoryRecord, onBack: () -> Unit, copy: (String) -> Unit) {
+    val edit = workspace.edit?.takeIf { it.id == record.id }
+    var copied by remember(record.id) { mutableStateOf<String?>(null) }
+    val canEdit = !workspace.busy && !workspace.journalLoading && workspace.journalProblem == null
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = onBack) { Text("Back to day") }
+        SectionTitle("Entry")
+        workspace.journalProblem?.let {
+            StatusText(it.message, error = true)
+            StatusText("Showing the last loaded copy.")
+        }
+        EntryPanel {
+            RecordMetadata(record, workspace.zone)
+            if (edit == null) {
+                if (record.displayText.isNotEmpty()) EntryText("Display text", record.displayText)
+                else if (record.currentNote == null) Text("Media entry")
+            } else {
+                OutlinedTextField(edit.text, workspace::changeEdit, Modifier.fillMaxWidth(),
+                    enabled = !workspace.busy, label = { Text("Display text") }, minLines = 3, maxLines = 8,
+                    isError = !validText(edit.text),
+                    supportingText = if (!validText(edit.text)) ({ Text("Enter 1–10,000 characters with some text.") }) else null)
+            }
+            if (record.original.isNotEmpty()) {
+                EntryText(if (record.originalTranscript != null) "Original transcript" else "Original text", record.original)
+            }
+            record.currentNote?.let { EntryText("Note", it) }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (edit == null && record.displayText.isNotEmpty()) {
+                    OutlinedButton(onClick = { workspace.startEdit(record) }, enabled = canEdit) { Text("Edit display text") }
+                    TextButton(onClick = { copy(record.displayText); copied = "Display text copied." }) { Text("Copy") }
+                    if (record.original.isNotEmpty()) {
+                        TextButton(onClick = { copy(record.original); copied = "Original copied." }) { Text("Copy original") }
+                    }
+                } else if (edit != null) {
+                    Button(onClick = { workspace.saveEdit(record) }, enabled = canEdit && validText(edit.text)) {
+                        Text("Save edit")
+                    }
+                    TextButton(onClick = workspace::cancelEdit, enabled = !workspace.busy) { Text("Cancel edit") }
+                }
+            }
+            copied?.let { StatusText(it) }
+            workspace.editError?.let { StatusText(it, error = true) }
+        }
+    }
+}
+
+@Composable
+private fun RecordMetadata(record: MemoryRecord, zone: ZoneId) {
+    Text("${record.source.label()} · ${record.captureMethod.label()} · ${displayTime(record.capturedAt, zone)}",
+        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private fun entrySummary(record: MemoryRecord): String =
+    record.displayText.ifEmpty { record.currentNote ?: "Media entry" }

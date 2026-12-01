@@ -4,7 +4,7 @@ SP2.4 moves the web, Android phone and standalone Wear clients onto the canonica
 
 ## Capture payloads
 
-A draft receives its UUID and capture instant at the first keystroke or the first speech round. Both stay fixed across edits, retries, app restarts and credential replacement. Clients send capture time as UTC with a `Z` suffix and at most six fractional digits. They do not send `capture_offset_minutes` or `capture_zone` yet, because a zone name the server does not know would make a capture permanently rejected. That choice is an open SP4/SP5 decision.
+A draft receives its UUID and capture instant at the first keystroke or the first accepted speech round, using that round's start time. Both stay fixed across review and retry. Once queued, the same identity survives app restarts and credential replacement within the same scope. The phone's unsaved editor is held in memory for the current process. Clients send capture time as UTC with a `Z` suffix and at most six fractional digits. They leave `capture_offset_minutes` and `capture_zone` unset.
 
 | Client | Text capture | Dictation |
 | --- | --- | --- |
@@ -12,7 +12,7 @@ A draft receives its UUID and capture instant at the first keystroke or the firs
 | Android phone (`CaptureEditor.payload`) | `text`, `android`, `original_text` | `dictation`, `android`, `transcript_segments` with every accepted recognition round in order |
 | Wear (`WatchReview.payload`) | `text`, `wear`, `original_text` | `dictation`, `wear`, `transcript_segments` with the single accepted result |
 
-The phone joins rounds in the editable display text with a space where needed, as before (SF.1). The original transcript is always the segments joined with one newline. Cancelled, failed, empty and stale recognition results never become segments. When the reviewed display text differs from the original, the client adds `initial_review: {"text": ...}`. The server stores it as revision 1 and keeps the original separate. The Kotlin shells cap dictation at 40 segments and a 10,000 code point original. All clients keep the inherited 10,000 code point limit for typed and reviewed text, below the server's 40,000.
+The phone keeps the exact accepted segments joined by a newline as the original transcript and uses the same join for untouched review text. Continuation after a user edit appends to the edited text with a space where needed (SF.1). Cancelled, failed, empty, stale and over-limit recognition results leave the previously accepted draft intact. When the reviewed text differs from the original, the client adds `initial_review: {"text": ...}`. The server stores it as revision 1 and retains the original separately. The Kotlin shells cap dictation at 40 segments and a 10,000 code point original. All clients keep the inherited 10,000 code point limit for typed and reviewed text, below the server's 40,000.
 
 The shared Kotlin models live in `android/core/src/main/kotlin/dev/lopix/daymote/core/Memory.kt` (`CaptureDraft.text`, `CaptureDraft.dictation`, `MemoryCreate`, `CaptureReceipt`, `MemoryRecord`, `RevisionRecord`, `MemoryPage`). Web types are in `web/src/memories.ts`.
 
@@ -42,9 +42,13 @@ Terminal rows stay visible with copy actions until the user explicitly discards 
 
 The web queue key is `v2:<origin>:<owner_id>` and the native scope is the SHA-256 of the canonical API URL and owner ID. A rotated owner secret or a replacement device credential for the same owner and destination keeps the queue. Another owner or destination selects a different, initially empty queue. Rows never move between scopes, including during migration.
 
+The phone opens Capture at launch and accepts only phone credentials in Connection. Once associated with a scope, a draft can be saved only into that scope. The user can restore the original connection to resume the draft or explicitly clear it. A successful local enqueue clears the draft and reports Pending. The last saved capture reports Synced only when the outbox reports its matching acknowledgement. Confirmed discard targets one pending copy in the active scope.
+
 ## Reads and revisions
 
-The web timeline and the phone's Today pane read one journal day with `GET /api/v1/memories?day=YYYY-MM-DD&limit=100` and follow `next_cursor` for at most 20 pages. Pages must echo the requested day and keep one journal zone. The web client uses the zone the server reports to compute "today" and to group local pending rows. Unacknowledged local rows from the selected day replace their server copy in the timeline and show `Pending` or `Needs attention`. Pending rows from other days are listed separately. The phone keeps its single bounded retry for an interrupted first read (SF.2).
+The web timeline and the phone's Today pane read one journal day with `GET /api/v1/memories?day=YYYY-MM-DD&limit=100` and follow `next_cursor` for at most 20 pages. Pages must echo the requested day and keep one journal zone. Both clients use the server zone to compute Today and group local pending rows. The phone starts with Europe/Istanbul until the server replies and re-requests Today if the server zone gives a different date. The phone sorts by capture instant and then UUID, matching the API. A pending row takes precedence over the same UUID returned by the journal until the local acknowledgement removes it. The Capture screen lists pending rows across days.
+
+The phone retries an interrupted journal read once after 300 ms (SF.2). It labels previously loaded same-day results when a refresh fails. It clears loaded results and details on connection changes and on authorization denial from the journal or outbox. Journal snapshots stay in process memory.
 
 An edit is a complete manual snapshot: `{id, expected_version, text, note}`. The current note is carried forward so an edit never erases it. The revision UUID is reused only for an identical retry of the same text at the same version. After a network failure, unverifiable reply or `409 revision_conflict`, the client reads `GET /memories/{id}/revisions/{revision_id}`. If that revision exists with the submitted text and note, the edit succeeded. Otherwise the original error is reported. On a real conflict the web reloads the day and keeps the user's draft text in the editor.
 
