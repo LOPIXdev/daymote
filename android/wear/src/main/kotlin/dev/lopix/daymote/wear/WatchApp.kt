@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,10 +48,12 @@ import androidx.wear.compose.material3.OutlinedButton
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.Text
 import dev.lopix.daymote.core.CaptureMethod
+import dev.lopix.daymote.nativecapture.QueueFailure
 
 @Composable
-internal fun WatchApp(workspace: WatchWorkspace, speak: () -> Unit, type: () -> Unit) {
+internal fun WatchApp(workspace: WatchWorkspace, speak: () -> Unit, type: () -> Unit, protectConnection: (Boolean) -> Unit) {
     var configuring by rememberSaveable { mutableStateOf(false) }
+    var showingDelivery by rememberSaveable { mutableStateOf(false) }
     val review = workspace.review
     val active = workspace.activeInput
     val closeConnection = {
@@ -61,11 +64,20 @@ internal fun WatchApp(workspace: WatchWorkspace, speak: () -> Unit, type: () -> 
         workspace.openConnection()
         configuring = true
     }
-    BackHandler(configuring || review != null || active != null) {
+    if (configuring) DisposableEffect(Unit) {
+        protectConnection(true)
+        onDispose { protectConnection(false) }
+    }
+    val closeDelivery = {
+        workspace.confirmDiscard(null)
+        showingDelivery = false
+    }
+    BackHandler(configuring || review != null || active != null || showingDelivery) {
         when {
-            configuring -> closeConnection()
+            configuring -> if (!workspace.busy) closeConnection()
             review != null -> workspace.cancelReview()
-            active != null -> workspace.endInput(active.type, "Input canceled.")
+            active != null -> workspace.cancelInput()
+            showingDelivery -> if (!workspace.busy) closeDelivery()
         }
     }
 
@@ -75,59 +87,86 @@ internal fun WatchApp(workspace: WatchWorkspace, speak: () -> Unit, type: () -> 
                 configuring -> ConnectionScreen(workspace, closeConnection)
                 review != null -> ReviewScreen(workspace, review, openConnection)
                 workspace.inlineText -> InlineTextScreen(workspace)
-                else -> CaptureScreen(workspace, speak, type, openConnection)
+                showingDelivery -> DeliveryScreen(workspace, openConnection, closeDelivery)
+                else -> CaptureScreen(workspace, speak, type, openConnection) { showingDelivery = true }
             }
         }
     }
 }
 
 @Composable
-private fun CaptureScreen(workspace: WatchWorkspace, speak: () -> Unit, type: () -> Unit, connect: () -> Unit) {
-    var confirmDiscard by remember { mutableStateOf(false) }
-    var showPending by remember { mutableStateOf(false) }
-    val active = workspace.activeInput
+private fun CaptureScreen(
+    workspace: WatchWorkspace,
+    speak: () -> Unit,
+    type: () -> Unit,
+    connect: () -> Unit,
+    delivery: () -> Unit,
+) {
     WatchList {
         item { WatchTitle("Daymote") }
-        workspace.notice?.let { notice -> item { NoticeText(notice) } }
-        if (active == null) {
-            item { PrimaryAction("Speak", speak, voice = true) }
-            item { SecondaryAction("Type", onClick = type) }
+        if (workspace.activeInput == null) {
+            item { PrimaryAction("Speak", speak, enabled = !workspace.busy, voice = true) }
+            workspace.notice?.let { notice -> item { NoticeText(notice) } }
+            if (workspace.textFallback) {
+                item { SecondaryAction("Type instead", !workspace.busy, type) }
+            }
+            if (workspace.url == null) item { CenterText("Set up Connection to send.") }
+            val count = workspace.pending.size
+            val label = when {
+                workspace.authBlocked -> "Delivery · Blocked"
+                count > 0 -> "Delivery · $count saved"
+                else -> "Delivery"
+            }
+            if (workspace.url != null) item { SecondaryAction(label, !workspace.busy, delivery) }
+            item { SecondaryAction("Connection", !workspace.busy, connect) }
         } else {
             item { NoticeText(WatchNotice("Waiting for input…")) }
-            item { SecondaryAction("Cancel") { workspace.endInput(active.type, "Input canceled.") } }
+            item { SecondaryAction("Cancel", onClick = workspace::cancelInput) }
         }
-        if (workspace.pending.isNotEmpty()) {
-            item { CenterText("${workspace.pending.size} pending · Saved on watch") }
-            workspace.pending.firstNotNullOfOrNull { it.error }?.let { error ->
-                item { NoticeText(WatchNotice(error, true)) }
-            }
-            if (workspace.pending.any { !it.terminal }) {
-                item { SecondaryAction("Retry sync", !workspace.busy, workspace::retryPending) }
-            }
-            item { SecondaryAction(if (showPending) "Hide pending" else "View pending") { showPending = !showPending } }
-            if (showPending) workspace.pending.forEach { drop ->
-                item(key = drop.payload.id.toString()) {
-                    Column {
-                        Transcript(drop.payload.displayText, "Pending")
-                        if (drop.payload.displayText != drop.payload.original) {
-                            Transcript(drop.payload.original, if (drop.payload.transcript != null) "Original transcript" else "Original text")
-                        }
-                        drop.error?.let { NoticeText(WatchNotice(it, true)) }
+    }
+}
+
+@Composable
+private fun DeliveryScreen(workspace: WatchWorkspace, connect: () -> Unit, close: () -> Unit) {
+    WatchList {
+        item { WatchTitle("Delivery") }
+        workspace.deliveryNotice?.let { notice -> item { NoticeText(notice) } }
+        if (workspace.lastReceipt != null) item { CenterText("Latest receipt · Synced") }
+        if (workspace.authBlocked) {
+            item { NoticeText(WatchNotice("Access blocked. Replace the token, then retry.", true)) }
+            item { SecondaryAction("Connection", !workspace.busy, connect) }
+        }
+        if (workspace.pending.any { !it.terminal }) {
+            item { SecondaryAction("Retry sync", !workspace.busy, workspace::retryPending) }
+        }
+        if (workspace.pending.isEmpty() && workspace.deliveryNotice?.error != true) {
+            item { CenterText("No pending captures.") }
+        }
+        workspace.pending.forEach { row ->
+            val id = row.payload.id
+            item(key = id.toString()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Transcript(row.payload.displayText, workspace.deliveryLabel(row))
+                    if (row.payload.displayText != row.payload.original) {
+                        Transcript(row.payload.original, if (row.payload.transcript != null) "Original transcript" else "Original text")
                     }
+                    val reason = when (row.failure) {
+                        QueueFailure.AUTH -> null
+                        QueueFailure.CONFLICT -> "The server already has a different entry with this ID."
+                        else -> row.error
+                    }
+                    reason?.let { NoticeText(WatchNotice(it, true)) }
                 }
             }
-            if (confirmDiscard) {
-                item { CenterText("Discard pending copies?") }
-                item { SecondaryAction("Discard copies", !workspace.busy) {
-                    confirmDiscard = false
-                    workspace.discardPending(workspace.pending.map { it.payload.id })
-                } }
-                item { SecondaryAction("Keep copies") { confirmDiscard = false } }
+            if (workspace.discardId == id) {
+                item { CenterText("Discard this watch copy?") }
+                item { SecondaryAction("Discard copy", !workspace.busy, workspace::discardPending) }
+                item { SecondaryAction("Keep copy", !workspace.busy) { workspace.confirmDiscard(null) } }
             } else {
-                item { SecondaryAction("Discard pending", !workspace.busy) { confirmDiscard = true } }
+                item { SecondaryAction("Discard…", !workspace.busy) { workspace.confirmDiscard(id) } }
             }
         }
-        item { SecondaryAction("Connection", !workspace.busy && active == null, connect) }
+        item { SecondaryAction("Back", !workspace.busy, close) }
     }
 }
 
@@ -159,8 +198,13 @@ private fun ReviewScreen(workspace: WatchWorkspace, review: WatchReview, connect
                 item { Transcript(review.text, "Display text") }
             }
             if (!validWatchText(review.text)) item { NoticeText(WatchNotice("Enter 1–10,000 characters.", true)) }
-            item { PrimaryAction("Save", workspace::saveReview, !workspace.busy && validWatchText(review.text)) }
-            if (workspace.url == null) item { SecondaryAction("Connection", !workspace.busy, connect) }
+            if (workspace.canSend) {
+                item { PrimaryAction("Send", workspace::sendReview, !workspace.busy && validWatchText(review.text)) }
+            } else {
+                val reason = if (workspace.url == null) "Set up Connection to send." else "Restore this draft’s connection to send."
+                item { CenterText(reason) }
+                item { PrimaryAction("Connection", connect, !workspace.busy) }
+            }
             item { SecondaryAction("Edit text", !workspace.busy) { editing = true } }
             if (review.text != review.raw) {
                 item { Transcript(review.raw, if (review.input.type == CaptureMethod.DICTATION) "Original transcript" else "Original text") }
@@ -178,16 +222,16 @@ private fun InlineTextScreen(workspace: WatchWorkspace) {
         item { WatchTitle("Type a thought") }
         item {
             WatchField("Thought", text, workspace::changeInlineText, multiline = true, openKeyboard = true) {
-                if (validWatchText(text)) workspace.receiveInput(CaptureMethod.TEXT, text)
+                workspace.reviewInlineText()
             }
         }
         item { PrimaryAction("Review", {
             keyboard?.hide()
-            workspace.receiveInput(CaptureMethod.TEXT, text)
+            workspace.reviewInlineText()
         }, validWatchText(text)) }
         item { SecondaryAction("Cancel") {
             keyboard?.hide()
-            workspace.endInput(CaptureMethod.TEXT, "Text entry canceled.")
+            workspace.cancelInput()
         } }
     }
 }
@@ -231,7 +275,7 @@ private fun WatchList(content: TransformingLazyColumnScope.() -> Unit) {
         TransformingLazyColumn(
             state = state,
             modifier = Modifier.fillMaxSize().imePadding(),
-            contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 32.dp, bottom = 36.dp),
+            contentPadding = PaddingValues(start = horizontal, end = horizontal, top = 24.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             content = content,
         )

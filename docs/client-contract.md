@@ -44,6 +44,21 @@ The web queue key is `v2:<origin>:<owner_id>` and the native scope is the SHA-25
 
 The phone opens Capture at launch and accepts only phone credentials in Connection. Once associated with a scope, a draft can be saved only into that scope. The user can restore the original connection to resume the draft or explicitly clear it. A successful local enqueue clears the draft and reports Pending. The last saved capture reports Synced only when the outbox reports its matching acknowledgement. Confirmed discard targets one pending copy in the active scope.
 
+## Standalone Wear capture (SP4.4)
+
+`MainActivity` delegates to the system recognition activity in the watch language. `WatchWorkspace` assigns the UUID and capture instant at input launch and accepts a single final result as the exact original transcript. Cancellation, no result and provider, microphone or network failure never enqueue. **Type instead** is available after an unsuccessful or canceled speech attempt. The watch can use its own keyboard when the remote input activity is unavailable. Display edits during review are optional and preserve the original. Review remains in memory until **Send** successfully commits the capture to the watch outbox.
+
+The watch accepts capture-only credentials. A draft started on a configured watch stays with the original canonical API URL and owner. An unconfigured draft associates on its first send attempt. A failed enqueue leaves that draft open with its UUID, time and scope. Replacing the credential for the same URL and owner preserves the draft and queue. Changing either scope component hides the earlier rows and receipt. **Forget connection** removes the credentials and retains durable rows under their original scope.
+
+| Wear feedback | Meaning |
+| --- | --- |
+| Saved on watch / Pending | SQLite accepted the payload. The item is waiting for delivery, including backoff after a transient error or invalid receipt. |
+| Retry queued | WorkManager accepted replacement of the previous unique request. Android's connected-network constraint still applies. |
+| Blocked | The row has a terminal rejection, or the whole scope is paused after enrollment or create authorization failed. After configuring a replacement token in the same scope, retry explicitly. |
+| Latest receipt · Synced | A validated receipt removed one row and became the single stored acknowledgement for this scope. Other items can still be Pending or Blocked. |
+
+The watch uses `Outbox`, `NativeRuntime`, `SqliteQueue` and `CaptureApi` for direct text delivery. Pending records and their originals are visible only in the selected scope. Confirmed discard targets one local UUID and cannot undo a create that already reached the server. The watch never invokes the archive or media paths. [Wear setup](native-setup.md#wear-capture-and-delivery)
+
 ## Reads and revisions
 
 The web timeline and the phone's Today pane read one journal day with `GET /api/v1/memories?day=YYYY-MM-DD&limit=100` and follow `next_cursor` for at most 20 pages. Pages must echo the requested day and keep one journal zone. Both clients use the server zone to compute Today and group local pending rows. The phone starts with Europe/Istanbul until the server replies and re-requests Today if the server zone gives a different date. The phone sorts by capture instant and then UUID, matching the API. A pending row takes precedence over the same UUID returned by the journal until the local acknowledgement removes it. The Capture screen lists pending rows across days.

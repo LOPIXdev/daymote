@@ -94,11 +94,13 @@ class QueueDrainTest {
         MockWebServer().use { server ->
             val queue = MemoryQueue(listOf(capture))
             val api = DeviceConnection(server.url("/api/v1").toString(), token, true).client()
-            server.enqueue(enrollment(ownerId))
-            server.enqueue(MockResponse().setResponseCode(201).setBody(record(UUID.randomUUID())))
-            assertTrue(drainQueue(queue, OWNER, { true }, api::verifyEnrollment) { api.create(it) })
-            assertEquals(QueueFailure.UNCONFIRMED, queue.snapshot(OWNER).pending.single().failure)
-            assertNull(queue.snapshot(OWNER).lastSynced)
+            for (body in listOf(record(UUID.randomUUID()), record(capture.id, timestamp.plusSeconds(1)), "{}")) {
+                server.enqueue(enrollment(ownerId))
+                server.enqueue(MockResponse().setResponseCode(201).setBody(body))
+                assertTrue(drainQueue(queue, OWNER, { true }, api::verifyEnrollment) { api.create(it) })
+                assertEquals(QueuedCapture(capture, QueueFailure.UNCONFIRMED), queue.snapshot(OWNER).pending.single())
+                assertNull(queue.snapshot(OWNER).lastSynced)
+            }
         }
     }
 
@@ -141,7 +143,8 @@ class QueueDrainTest {
 
     private fun enrollment(owner: String) = MockResponse().setBody("""{"owner_id":"$owner","role":"capture"}""")
 
-    private fun record(id: UUID) = """{"id":"$id","captured_at":"$timestamp","received_at":"$timestamp"}"""
+    private fun record(id: UUID, capturedAt: Instant = timestamp) =
+        """{"id":"$id","captured_at":"$capturedAt","received_at":"$timestamp"}"""
 
     private class MemoryQueue(captures: List<MemoryCreate>) : QueueStore {
         private val rows = captures.associateTo(linkedMapOf()) { it.id to QueuedCapture(it) }

@@ -14,6 +14,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.await
 import dev.lopix.daymote.core.CaptureApiException
+import dev.lopix.daymote.core.DeviceRole
 import dev.lopix.daymote.core.MediaCancellation
 import dev.lopix.daymote.core.MemoryCreate
 import java.io.IOException
@@ -35,14 +36,16 @@ import kotlinx.coroutines.withContext
 
 class NativeRuntime private constructor(private val context: Context) : Outbox, MediaOutbox {
     private val debuggable = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+    private val wear = context.packageName == "dev.lopix.daymote.wear"
     private val connectionRevision = MutableStateFlow(0L)
     private val connectionStore = KeystoreConnectionStore(
         context, "daymote.${context.packageName.substringAfterLast('.')}.connection",
         debuggable,
     )
     val connections: ConnectionStore = object : ConnectionStore {
-        override fun load() = connectionStore.load()
+        override fun load() = connectionStore.load()?.also(::checkRole)
         override fun save(connection: DeviceConnection) {
+            checkRole(connection)
             connectionStore.save(connection)
             connectionRevision.update { it + 1 }
         }
@@ -50,6 +53,10 @@ class NativeRuntime private constructor(private val context: Context) : Outbox, 
             connectionStore.forget()
             connectionRevision.update { it + 1 }
         }
+    }
+
+    private fun checkRole(connection: DeviceConnection) {
+        require(!wear || connection.role == DeviceRole.CAPTURE) { "Wear requires a capture-only token." }
     }
     private val queue = SqliteQueue(context)
     private val draining = Mutex()
@@ -72,9 +79,10 @@ class NativeRuntime private constructor(private val context: Context) : Outbox, 
     override suspend fun retry(connection: DeviceConnection) = withContext(Dispatchers.IO) {
         draining.withLock {
             check(loadConnection() == connection) { "The active connection changed." }
-            queue.clearAuth(connection.scope)
             // A successor would wait behind the previous request's backoff.
             schedule(ExistingWorkPolicy.REPLACE, required = true)
+            // Keep the authorization pause if WorkManager could not accept the replacement.
+            queue.clearAuth(connection.scope)
         }
     }
 

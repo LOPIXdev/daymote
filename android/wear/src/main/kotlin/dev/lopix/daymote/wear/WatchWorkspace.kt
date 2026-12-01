@@ -1,5 +1,7 @@
 package dev.lopix.daymote.wear
 
+import android.app.Activity
+import android.speech.RecognizerIntent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,6 +14,7 @@ import dev.lopix.daymote.core.CaptureMethod
 import dev.lopix.daymote.nativecapture.ConnectionStore
 import dev.lopix.daymote.nativecapture.DeviceConnection
 import dev.lopix.daymote.nativecapture.Outbox
+import dev.lopix.daymote.nativecapture.QueueFailure
 import dev.lopix.daymote.nativecapture.QueuedCapture
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -22,7 +25,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal data class InputAttempt(val draft: CaptureDraft, val type: CaptureMethod)
+internal data class InputAttempt(val draft: CaptureDraft, val type: CaptureMethod, val scope: String?)
 
 /** A reviewed watch capture. A single accepted recognition result is the one transcript segment. */
 internal data class WatchReview(val input: InputAttempt, val raw: String, val text: String) {
@@ -51,7 +54,7 @@ internal class WatchWorkspace(
 ) : ViewModel() {
     private var connection: DeviceConnection? = null
     private var queueObserver: Job? = null
-    private var lastSynced: UUID? = null
+    private var delegatedInput: InputAttempt? = null
 
     var busy by mutableStateOf(false)
         private set
@@ -67,6 +70,8 @@ internal class WatchWorkspace(
         private set
     var activeInput by mutableStateOf<InputAttempt?>(null)
         private set
+    var textFallback by mutableStateOf(false)
+        private set
     var inlineText by mutableStateOf(false)
         private set
     var inlineDraft by mutableStateOf("")
@@ -75,46 +80,113 @@ internal class WatchWorkspace(
         private set
     var pending by mutableStateOf(emptyList<QueuedCapture>())
         private set
+    var lastReceipt by mutableStateOf<UUID?>(null)
+        private set
+    var deliveryNotice by mutableStateOf<WatchNotice?>(null)
+        private set
+    var discardId by mutableStateOf<UUID?>(null)
+        private set
+
+    val authBlocked: Boolean get() = pending.any { it.failure == QueueFailure.AUTH }
+    val canSend: Boolean
+        get() {
+            val draft = review ?: return false
+            val owner = connection ?: return false
+            return draft.input.scope == null || draft.input.scope == owner.scope
+        }
+
+    fun deliveryLabel(row: QueuedCapture): String = if (row.terminal || authBlocked) "Blocked" else "Pending"
 
     init {
         work {
             storeAction("Enter the connection again.") {
-                withContext(io) { store.load() }?.let(::connect)
+                withContext(io) { store.load() }?.let {
+                    check(it.role == DeviceRole.CAPTURE)
+                    connect(it)
+                }
             }
         }
     }
 
-    fun startInput(type: CaptureMethod): Boolean {
-        if (activeInput != null || review != null) return false
-        activeInput = InputAttempt(beginDraft(), type)
+    fun delegateInput(type: CaptureMethod): Boolean {
+        if (busy || activeInput != null || review != null || delegatedInput != null) return false
+        if (type == CaptureMethod.TEXT && !textFallback) return false
+        val attempt = InputAttempt(beginDraft(), type, connection?.scope)
+        activeInput = attempt
+        delegatedInput = attempt
         notice = null
         return true
     }
 
-    fun receiveInput(type: CaptureMethod, text: String?) {
+    fun speechResult(code: Int, results: List<String>?) {
+        if (!finishDelegation(CaptureMethod.DICTATION)) return
+        if (code == Activity.RESULT_OK) {
+            receiveInput(CaptureMethod.DICTATION, results?.firstOrNull { it.isNotBlank() })
+            return
+        }
+        val message = when (code) {
+            Activity.RESULT_CANCELED -> "Speech canceled."
+            RecognizerIntent.RESULT_NO_MATCH -> "No speech recognized."
+            RecognizerIntent.RESULT_NETWORK_ERROR -> "Speech provider needs a connection."
+            RecognizerIntent.RESULT_AUDIO_ERROR -> "Speech provider could not use the microphone."
+            else -> "The speech provider failed."
+        }
+        endInput(CaptureMethod.DICTATION, message, error = code != Activity.RESULT_CANCELED)
+    }
+
+    fun speechLaunchFailed(permissionDenied: Boolean) {
+        if (!finishDelegation(CaptureMethod.DICTATION)) return
+        val message = if (permissionDenied) "Permission to open the speech provider was denied."
+        else "Speech provider unavailable."
+        endInput(CaptureMethod.DICTATION, message, error = true)
+    }
+
+    fun keyboardResult(code: Int, text: String? = null) {
+        if (!finishDelegation(CaptureMethod.TEXT)) return
+        when {
+            code == Activity.RESULT_CANCELED -> endInput(CaptureMethod.TEXT, "Text entry canceled.")
+            code == Activity.RESULT_OK && text != null -> receiveInput(CaptureMethod.TEXT, text)
+            else -> inlineText = true
+        }
+    }
+
+    private fun finishDelegation(type: CaptureMethod): Boolean {
+        val attempt = delegatedInput?.takeIf { it.type == type } ?: return false
+        delegatedInput = null
+        return activeInput === attempt
+    }
+
+    private fun receiveInput(type: CaptureMethod, text: String?) {
         val attempt = activeInput?.takeIf { it.type == type } ?: return
         activeInput = null
         inlineText = false
         inlineDraft = ""
         if (text == null || !validWatchText(text)) {
-            val message = if (type == CaptureMethod.DICTATION) "No usable transcript. Try again or type."
+            if (type == CaptureMethod.DICTATION) textFallback = true
+            val message = if (type == CaptureMethod.DICTATION) "No usable transcript."
             else "Enter some text and try again."
             notice = WatchNotice(message, error = true)
             return
         }
+        if (type == CaptureMethod.DICTATION) textFallback = false
         review = WatchReview(attempt, raw = text, text = text)
     }
 
-    fun endInput(type: CaptureMethod, message: String, error: Boolean = false) {
+    private fun endInput(type: CaptureMethod, message: String, error: Boolean = false) {
         if (activeInput?.type != type) return
         activeInput = null
         inlineText = false
         inlineDraft = ""
+        if (type == CaptureMethod.DICTATION) textFallback = true
         notice = WatchNotice(message, error)
     }
 
-    fun useInlineText() {
-        if (activeInput?.type == CaptureMethod.TEXT) inlineText = true
+    fun cancelInput() {
+        activeInput?.let { endInput(it.type, "Input canceled.") }
+    }
+
+    fun reviewInlineText() {
+        if (inlineText && validWatchText(inlineDraft)) receiveInput(CaptureMethod.TEXT, inlineDraft)
     }
 
     fun changeInlineText(text: String) {
@@ -126,38 +198,55 @@ internal class WatchWorkspace(
     }
 
     fun cancelReview() {
+        if (busy) return
         review = null
         notice = WatchNotice("Draft canceled.")
     }
 
-    fun saveReview() = work {
-        val draft = review?.takeIf { validWatchText(it.text) } ?: return@work
+    fun sendReview() = work {
+        var draft = review?.takeIf { validWatchText(it.text) } ?: return@work
         val owner = connection
         if (owner == null) {
             notice = WatchNotice("Set up Connection to save. Your draft is still open.", true)
             return@work
         }
+        if (!canSend) {
+            notice = WatchNotice("Restore this draft’s connection to send.", true)
+            return@work
+        }
+        // Once a send is attempted, even an ambiguous storage error must not let the draft cross scopes.
+        if (draft.input.scope == null) {
+            draft = draft.copy(input = draft.input.copy(scope = owner.scope))
+            review = draft
+        }
         queueAction("Could not save on watch. Your draft is still open.") {
             val payload = draft.payload()
             outbox.enqueue(owner, payload)
             review = null
-            notice = WatchNotice(if (lastSynced == payload.id) "Synced" else "Saved on watch · Pending")
+            notice = WatchNotice("Saved on watch.")
         }
     }
 
     fun retryPending() = work {
         val owner = connection ?: return@work
-        queueAction("Could not schedule sync. Try again.") {
+        if (pending.none { !it.terminal }) return@work
+        queueAction("Could not schedule sync. Try again.", onError = { deliveryNotice = it }) {
             outbox.retry(owner)
-            if (pending.any { !it.terminal }) notice = WatchNotice("Retry queued.")
+            deliveryNotice = WatchNotice("Retry queued.")
         }
     }
 
-    fun discardPending(ids: List<UUID>) = work {
+    fun confirmDiscard(id: UUID?) {
+        if (!busy) discardId = id?.takeIf { candidate -> pending.any { it.payload.id == candidate } }
+    }
+
+    fun discardPending() = work {
         val owner = connection ?: return@work
-        queueAction("Could not discard pending copies. Try again.") {
-            outbox.discard(owner, ids)
-            notice = WatchNotice("Pending copies discarded.")
+        val id = discardId?.takeIf { candidate -> pending.any { it.payload.id == candidate } } ?: return@work
+        queueAction("Could not discard this copy. Try again.", onError = { deliveryNotice = it }) {
+            outbox.discard(owner, listOf(id))
+            discardId = null
+            deliveryNotice = WatchNotice("Watch copy discarded.")
         }
     }
 
@@ -214,14 +303,17 @@ internal class WatchWorkspace(
         url = owner?.url
         connectionNotice = null
         pending = emptyList()
-        lastSynced = null
+        lastReceipt = null
+        discardId = null
+        deliveryNotice = null
         if (owner != null) queueObserver = viewModelScope.launch {
-            outbox.observe(owner).catch { notice = WatchNotice("Could not read pending drops.", true) }.collect { snapshot ->
+            outbox.observe(owner).catch {
+                deliveryNotice = WatchNotice("Could not read saved captures.", true)
+            }.collect { snapshot ->
+                if (lastReceipt != snapshot.lastSynced || pending != snapshot.pending) deliveryNotice = null
                 pending = snapshot.pending
-                if (snapshot.lastSynced != null && snapshot.lastSynced != lastSynced && pending.isEmpty()) {
-                    notice = WatchNotice("Synced")
-                }
-                lastSynced = snapshot.lastSynced
+                lastReceipt = snapshot.lastSynced
+                if (discardId != null && pending.none { it.payload.id == discardId }) discardId = null
             }
         }
     }
@@ -236,13 +328,17 @@ internal class WatchWorkspace(
         }
     }
 
-    private suspend fun queueAction(message: String, action: suspend () -> Unit) {
+    private suspend fun queueAction(
+        message: String,
+        onError: (WatchNotice) -> Unit = { notice = it },
+        action: suspend () -> Unit,
+    ) {
         try {
             action()
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            notice = WatchNotice(message, true)
+            onError(WatchNotice(message, true))
         }
     }
 

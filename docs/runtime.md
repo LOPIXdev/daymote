@@ -52,6 +52,8 @@ The API process stays single-worker with its own body limits. Proxy `/health` an
 
 Point `JAVA_HOME` at a JDK 17 installation and `ANDROID_HOME` at the SDK with platform 35. From `android/`, use `./gradlew.bat :mobile:assembleDebug :wear:assembleDebug` on Windows. The modules produce independent debug packages under their respective `build/outputs/apk/debug/` directories. Both clients start without a configured API destination. Connection provisioning uses the authorized Daymote HTTPS API URL ending in `/api/v1` and the app's scoped device token.
 
+[APK paths, native provisioning and Checkpoint 2](native-setup.md)
+
 ## Baseline verification
 
 SP1.3 verified these installed or resolved versions against `backend/requirements.txt`, `web/package-lock.json`, the Gradle wrapper and the Android version catalog.

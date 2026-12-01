@@ -108,7 +108,8 @@ class ManualRetryTest {
                     }
                 }
                 assertEquals("Unique work states: ${requests.map(WorkInfo::state)}", 1, requests.size)
-                assertTrue(requests.single().state != WorkInfo.State.BLOCKED)
+                assertEquals(NetworkType.CONNECTED, requests.single().constraints.requiredNetworkType)
+                assertEquals(WorkInfo.State.ENQUEUED, requests.single().state)
             } finally {
                 manager.cancelUniqueWork(WORK_NAME).await()
                 runtime.connections.forget()

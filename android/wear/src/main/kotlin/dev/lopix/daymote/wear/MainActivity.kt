@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
 import android.speech.RecognizerIntent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,29 +26,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private val speech = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        when (result.resultCode) {
-            Activity.RESULT_OK -> workspace.receiveInput(CaptureMethod.DICTATION, result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull { it.isNotBlank() })
-            Activity.RESULT_CANCELED -> workspace.endInput(CaptureMethod.DICTATION, "Speech canceled.")
-            RecognizerIntent.RESULT_NO_MATCH -> workspace.endInput(CaptureMethod.DICTATION, "No speech recognized. Try again or type.", true)
-            RecognizerIntent.RESULT_NETWORK_ERROR -> workspace.endInput(CaptureMethod.DICTATION, "Speech needs a connection. You can type instead.", true)
-            else -> workspace.endInput(CaptureMethod.DICTATION, "Speech unavailable. Try again or type.", true)
-        }
+        workspace.speechResult(result.resultCode, result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS))
     }
 
     private val keyboard = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        when (result.resultCode) {
-            Activity.RESULT_OK -> workspace.receiveInput(CaptureMethod.TEXT, result.data?.let {
-                RemoteInput.getResultsFromIntent(it)?.getCharSequence(THOUGHT)?.toString()
-            })
-            Activity.RESULT_CANCELED -> workspace.endInput(CaptureMethod.TEXT, "Text entry canceled.")
-            else -> workspace.useInlineText()
-        }
+        workspace.keyboardResult(result.resultCode, result.data?.let {
+            RemoteInput.getResultsFromIntent(it)?.getCharSequence(THOUGHT)?.toString()
+        })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { WatchApp(workspace, ::speak, ::type) }
+        setContent { WatchApp(workspace, ::speak, ::type, ::protectConnection) }
     }
 
     override fun onStart() {
@@ -56,31 +46,36 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun speak() {
-        if (!workspace.startInput(CaptureMethod.DICTATION)) return
+        if (!workspace.delegateInput(CaptureMethod.DICTATION)) return
         val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE, resources.configuration.locales[0].toLanguageTag())
         try {
             speech.launch(request)
         } catch (_: ActivityNotFoundException) {
-            workspace.endInput(CaptureMethod.DICTATION, "Speech unavailable. You can type instead.", true)
+            workspace.speechLaunchFailed(permissionDenied = false)
         } catch (_: SecurityException) {
-            workspace.endInput(CaptureMethod.DICTATION, "Could not open speech. You can type instead.", true)
+            workspace.speechLaunchFailed(permissionDenied = true)
         }
     }
 
     private fun type() {
-        if (!workspace.startInput(CaptureMethod.TEXT)) return
+        if (!workspace.delegateInput(CaptureMethod.TEXT)) return
         val request = RemoteInputIntentHelper.createActionRemoteInputIntent()
         val field = RemoteInput.Builder(THOUGHT).setLabel("Type a thought").setAllowFreeFormInput(true).build()
         RemoteInputIntentHelper.putRemoteInputsExtra(request, listOf(field))
         try {
             keyboard.launch(request)
         } catch (_: ActivityNotFoundException) {
-            workspace.useInlineText()
+            workspace.keyboardResult(Activity.RESULT_FIRST_USER)
         } catch (_: SecurityException) {
-            workspace.useInlineText()
+            workspace.keyboardResult(Activity.RESULT_FIRST_USER)
         }
+    }
+
+    private fun protectConnection(protect: Boolean) {
+        if (protect) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     private companion object { const val THOUGHT = "daymote_thought" }
