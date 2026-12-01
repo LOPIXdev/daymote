@@ -2,12 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { beginDraft, journalDay, legacyToMemory, textMemory, validText } from '../src/memories.ts'
-import { createMemory, deleteMemory, listDay, reviseMemory } from '../src/records.ts'
+import { createMemory, deleteMemory, listDay, readMemory, reviseMemory } from '../src/records.ts'
 import { dayItems, itemId } from '../src/day.ts'
 import { login, requiresLogin } from '../src/api.ts'
 import { openSession, readSession } from '../src/session.ts'
 import { terminalReason } from '../src/queue.ts'
 import { ApiError } from '../src/api.ts'
+import { archiveLink, calendarDay, entryLink, readRoute } from '../src/navigation.ts'
 
 const fixture = JSON.parse(await readFile(new URL('../../docs/contracts/legacy-queue-conversion.json', import.meta.url), 'utf8'))
 const original = textMemory(beginDraft(), '  A thought\r\n\t💡 ')
@@ -19,7 +20,7 @@ function record(memory = original, overrides = {}) {
     capture_method: memory.capture_method, source: memory.source, capture_offset_minutes: null, capture_zone: null,
     original_text: memory.original_text ?? null,
     original_transcript: memory.transcript_segments?.join('\n') ?? memory.original_transcript ?? null,
-    transcript_segments: memory.transcript_segments ?? [], original_note: null, original_audio_asset_id: null, assets: [],
+    transcript_segments: memory.transcript_segments ?? [], original_note: memory.original_note ?? null, original_audio_asset_id: null, assets: [],
     state: 'ready', version: memory.initial_review ? 1 : 0, current_revision: null, ...overrides,
   }
 }
@@ -95,9 +96,52 @@ test('day reads follow signed cursors to completion and reject mismatched pages'
   assert.equal(page.zone, 'Europe/Istanbul')
   assert.deepEqual(urls, ['/api/v1/memories?day=2026-11-29&limit=100', '/api/v1/memories?day=2026-11-29&limit=100&cursor=abc.def'])
   fetch.mock.mockImplementation(async () => Response.json({ journal_zone: 'UTC', from_day: '2026-11-28', to_day: '2026-11-28', items: [], next_cursor: null }))
-  await assert.rejects(listDay('csrf', '2026-11-29'), /Invalid timeline/)
+  await assert.rejects(listDay('csrf', '2026-11-29'), /Invalid journal/)
   fetch.mock.mockImplementation(async () => Response.json({ journal_zone: 'UTC', from_day: '2026-11-29', to_day: '2026-11-29', items: [], next_cursor: 'again' }))
+  const before = fetch.mock.callCount()
   await assert.rejects(listDay('csrf', '2026-11-29'), /more entries/)
+  assert.equal(fetch.mock.callCount() - before, 20)
+})
+
+test('entry reads reject another identity or invalid attachment metadata and use the caller cancellation', async t => {
+  const signal = new AbortController().signal
+  const attachment = { id: crypto.randomUUID(), kind: 'image', display_filename: 'fixture.png', mime_type: 'image/png', size_bytes: 32, state: 'ready' }
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, '/api/v1/memories/' + original.id)
+    assert.equal(init.headers.get('X-CSRF-Token'), 'csrf')
+    assert.equal(init.cache, 'no-store')
+    assert.ok(init.signal)
+    return Response.json(record(original, { assets: [attachment] }))
+  })
+  assert.deepEqual((await readMemory('csrf', original.id, signal)).assets, [attachment])
+  fetch.mock.mockImplementation(async () => Response.json(record({ ...original, id: crypto.randomUUID() })))
+  await assert.rejects(readMemory('csrf', original.id, signal), /Invalid entry/)
+  fetch.mock.mockImplementation(async () => Response.json(record(original, { assets: [{ ...attachment, kind: 'script' }] })))
+  await assert.rejects(readMemory('csrf', original.id, signal), /Invalid memory/)
+})
+
+test('notes are preserved exactly and a mismatched note cannot acknowledge a queued capture', async t => {
+  const note = '  Extra context\n 🧪 '
+  const memory = textMemory(beginDraft(), 'Original', note)
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    assert.deepEqual(JSON.parse(init.body), memory)
+    return Response.json(record(memory), { status: 201 })
+  })
+  assert.equal((await createMemory('csrf', memory)).original_note, note)
+  fetch.mock.mockImplementation(async () => Response.json(record(memory, { original_note: note.trim() }), { status: 201 }))
+  await assert.rejects(createMemory('csrf', memory), /Unrecognized memory acknowledgement/)
+})
+
+test('hash routes validate journal calendar days and UUIDs', () => {
+  assert.deepEqual(readRoute('#today'), { kind: 'today' })
+  assert.deepEqual(readRoute('#capture'), { kind: 'capture' })
+  assert.deepEqual(readRoute('#settings'), { kind: 'settings' })
+  assert.deepEqual(readRoute(archiveLink('2028-02-29')), { kind: 'archive', day: '2028-02-29' })
+  assert.deepEqual(readRoute(entryLink(original.id)), { kind: 'entry', id: original.id })
+  for (const hash of ['#entry/no-id', '#archive/2026-02-29', '#archive/0000-01-01', '#archive/2026-04-31', '#capture/other']) {
+    assert.deepEqual(readRoute(hash), { kind: 'today' })
+  }
+  assert.equal(calendarDay('2026-13-01'), false)
 })
 
 test('a revision carries the note forward and confirms a lost reply by reading its own ID', async t => {
@@ -152,6 +196,8 @@ test('journal days follow the configured zone at UTC boundaries and merge same-d
   const items = dayItems(synced, pending, '2026-11-29', 'Europe/Istanbul')
   assert.deepEqual(items.map(itemId), ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000003'])
   assert.deepEqual(items.map(item => item.kind), ['local', 'synced', 'local'])
+  const conflict = { ...pending[1], blocked: 'conflict', memory: { ...pending[1].memory, original_text: 'Different original' } }
+  assert.equal(dayItems(synced, [conflict], '2026-11-29', 'Europe/Istanbul').at(-1).kind, 'synced')
   assert.equal(validText(' \n'), false)
   assert.equal(validText('🌿'.repeat(10000)), true)
 })

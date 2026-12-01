@@ -1,19 +1,9 @@
 import { useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
-import { displayText, localTime, methods, originalOf, sources, validText, type MemoryCreate, type MemoryRecord } from './memories'
-import { archiveStatus, itemId, type TimelineItem } from './day'
+import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources, type MemoryRecord } from './memories'
+import { itemId, memoryOf, type TimelineItem } from './day'
 import { Icon } from './Icon'
+import { entryLink } from './navigation'
 import type { Quarantined, Queued } from './queue'
-
-type Actions = {
-  zone: string
-  connected: boolean
-  edits: Map<string, string>
-  discard: (row: Queued) => Promise<void>
-  edit: (item: MemoryRecord, text: string) => Promise<void>
-  remove: (item: MemoryRecord) => Promise<void>
-  onError: (cause: unknown) => void
-}
 
 export function CopyText({ text, label = 'Copy' }: { text: string, label?: string }) {
   const [feedback, setFeedback] = useState('')
@@ -21,73 +11,112 @@ export function CopyText({ text, label = 'Copy' }: { text: string, label?: strin
     try { await navigator.clipboard.writeText(text); setFeedback('Copied.') }
     catch { setFeedback('Select the text to copy it manually.') }
   }
-  return <span className="copy-action"><button onClick={copy}>{label !== 'Copy' && <Icon name="copy"/>}{label}</button><span role="status">{feedback}</span></span>
+  return <span className="copy-action"><button onClick={copy}><Icon name="copy"/>{label}</button><span role="status">{feedback}</span></span>
 }
 
-function Provenance({ memory }: { memory: MemoryCreate | MemoryRecord }) {
-  return <span>{sources[memory.source]} · {methods[memory.capture_method]}</span>
+function Metadata({ item, zone, includeDay = false }: { item: TimelineItem, zone: string, includeDay?: boolean }) {
+  const memory = memoryOf(item)
+  const hasCaptureTime = Number.isFinite(Date.parse(memory.captured_at))
+  return <div className="metadata">
+    {hasCaptureTime ? <time dateTime={memory.captured_at}>{includeDay && `${dayLabel(journalDay(memory.captured_at, zone))} · `}
+      {localTime(memory.captured_at, zone)}</time> : <span>Capture time unavailable</span>}
+    <span>{sources[memory.source]} · {methods[memory.capture_method]}</span>
+    <span className={'status' + (item.kind === 'local' ? ' pending' : '')}>
+      <Icon name={item.kind === 'local' ? 'clock' : 'check'}/>
+      {item.kind === 'local' ? item.row.blocked ? 'Needs attention' : 'Pending' : 'Synced'}
+    </span>
+  </div>
 }
 
-function Original({ memory }: { memory: MemoryCreate | MemoryRecord }) {
-  return <details><summary>Original {memory.capture_method === 'dictation' ? 'transcript' : 'text'}</summary>
-    <p className="original">{originalOf(memory)}</p></details>
+function MediaMetadata({ record, detail }: { record: MemoryRecord, detail: boolean }) {
+  if (!record.assets.length) return null
+  return <ul className="media-list" aria-label="Attachments">{record.assets.map(asset =>
+    <li key={asset.id}><strong>{assetLabels[asset.kind]}</strong>
+      {detail && <><span>{asset.display_filename}</span><span>{asset.mime_type} · {asset.size_bytes.toLocaleString('en-GB')} bytes</span></>}
+      <span>{asset.kind === 'image' ? 'Preview' : 'Playback'} available in SP5.3</span>
+    </li>)}
+  </ul>
 }
 
-function Entry({ item, zone, edit, remove, onError, connected, edits }: Omit<Actions, 'discard'> & { item: MemoryRecord }) {
-  const text = displayText(item)
-  const [mode, setMode] = useState<'read' | 'edit' | 'delete'>(edits.has(item.id) ? 'edit' : 'read')
-  const [draft, setDraft] = useState(edits.get(item.id) ?? text)
+// The journal currently renders Original only. Refined will use its own content renderer.
+function Original({ item, detail = false }: { item: TimelineItem, detail?: boolean }) {
+  const memory = memoryOf(item)
+  const text = originalOf(memory)
+  return <>
+    {text && <p className="original">{text}</p>}
+    {memory.original_note && <div className="original-note"><strong>Note</strong><p className="original">{memory.original_note}</p></div>}
+    {item.kind === 'synced' && <MediaMetadata record={item.record} detail={detail}/>}
+  </>
+}
+
+export function JournalCards({ items, zone }: { items: TimelineItem[], zone: string }) {
+  return <div className="journal-cards" aria-label="Journal entries">{items.map(item =>
+    <article key={itemId(item)} className="panel entry summary-card" data-id={itemId(item)}>
+      <Metadata item={item} zone={zone}/><Original item={item}/>
+      <a className="control" href={entryLink(itemId(item))}>Open entry <Icon name="arrow"/></a>
+    </article>)}
+  </div>
+}
+
+export function EntryDetail({ item, zone, canDelete, remove, onError }: {
+  item: TimelineItem, zone: string, canDelete: boolean, remove: (id: string) => Promise<void>, onError: (cause: unknown) => void
+}) {
+  const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
-  const editor = useRef<HTMLTextAreaElement>(null)
-  function startEdit() {
-    edits.set(item.id, text)
-    // Mount and focus during the tap so iOS Safari can open the software keyboard.
-    flushSync(() => {
-      setDraft(text)
-      setMode('edit')
-    })
-    editor.current?.focus()
-  }
-  async function apply() {
-    if (busy || !connected) return
+  const deleting = useRef(false)
+  const text = originalOf(memoryOf(item))
+  async function confirmDelete() {
+    if (!canDelete || deleting.current) return
+    deleting.current = true
     setBusy(true)
-    try {
-      if (mode === 'edit') await edit(item, draft)
-      else await remove(item)
-      edits.delete(item.id)
-      setMode('read')
-    } catch (cause) { onError(cause) }
-    finally { setBusy(false) }
+    try { await remove(itemId(item)); setConfirm(false) }
+    catch (cause) { onError(cause) }
+    finally { deleting.current = false; setBusy(false) }
   }
-  return <article className="entry" data-id={item.id}>
-    <div className="metadata"><time dateTime={item.captured_at}>{localTime(item.captured_at, zone)}</time><Provenance memory={item}/>
-      <span className="status"><Icon name={item.assets.length ? 'inbox' : 'check'}/>{archiveStatus(item)}</span></div>
-    {mode === 'edit' ? <label>Edit text<textarea ref={editor} value={draft} onChange={e => { setDraft(e.target.value); edits.set(item.id, e.target.value) }} readOnly={!connected || busy}/></label> : <p className="drop-text">{text}</p>}
-    <Original memory={item}/>
-    {mode === 'read' ? <div className="entry-actions">
-      <button disabled={!connected} onClick={startEdit}>Edit</button>
-      <CopyText text={text}/>
-      <button disabled={!connected} className="destructive" onClick={() => setMode('delete')}>Delete</button>
-    </div> : <div className="entry-actions">
-      {mode === 'delete' && <strong>Delete this entry and its original?</strong>}
-      <button className={mode === 'delete' ? 'danger' : 'primary'} disabled={!connected || busy || (mode === 'edit' && !validText(draft))} onClick={apply}>{mode === 'edit' ? 'Save changes' : 'Delete permanently'}</button>
-      <button disabled={busy} onClick={() => { edits.delete(item.id); setMode('read') }}>Cancel</button>
-    </div>}
+  return <article className="panel entry" data-id={itemId(item)}>
+    <Metadata item={item} zone={zone}/>
+    <dl className="entry-times">
+      <dt>Captured</dt><dd>{Number.isFinite(Date.parse(memoryOf(item).captured_at)) ? <time dateTime={memoryOf(item).captured_at}>
+        {dayLabel(journalDay(memoryOf(item).captured_at, zone))} · {localTime(memoryOf(item).captured_at, zone)} · {zone}
+      </time> : 'Capture time unavailable'}</dd>
+      {item.kind === 'synced' && <><dt>Received</dt><dd><time dateTime={item.record.received_at}>
+        {dayLabel(journalDay(item.record.received_at, zone))} · {localTime(item.record.received_at, zone)}
+      </time></dd></>}
+    </dl>
+    <h2>Original</h2>
+    <Original item={item} detail/>
+    <div className="entry-actions">
+      {text && <CopyText text={text} label="Copy original"/>}
+      {item.kind === 'local' ? <a className="control" href="#settings">Manage delivery</a> : confirm ? <>
+        <strong>Delete this journal entry and its originals?</strong>
+        <button className="danger" disabled={!canDelete || busy} onClick={confirmDelete}>Delete permanently</button>
+        <button disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
+      </> : <button className="destructive" disabled={!canDelete} onClick={() => setConfirm(true)}>Delete entry</button>}
+    </div>
   </article>
 }
 
-export function LocalEntry({ row, zone, discard, onError }: Pick<Actions, 'discard' | 'onError' | 'zone'> & { row: Queued }) {
+export function LocalEntry({ row, zone, syncing, discard, onError }: {
+  row: Queued, zone: string, syncing: boolean, discard: (row: Queued) => Promise<void>, onError: (cause: unknown) => void
+}) {
   const [confirm, setConfirm] = useState(false)
-  const text = displayText(row.memory)
+  const [busy, setBusy] = useState(false)
+  const item = { kind: 'local' as const, row }
   return <article className="entry" data-id={row.memory.id}>
-    <div className="metadata"><time dateTime={row.memory.captured_at}>{localTime(row.memory.captured_at, zone)}</time><Provenance memory={row.memory}/>
-      <span className="status pending"><Icon name="clock"/>{row.blocked ? 'Needs attention' : 'Pending'}</span></div>
-    <p className="drop-text">{text}</p>
-    {text !== originalOf(row.memory) && <Original memory={row.memory}/>}
-    <CopyText text={text}/>
-    {row.blocked && <><p role="alert">{row.blocked} Automatic retry stopped. Copy the text before discarding this local copy.</p>
-      {confirm ? <><button className="danger" onClick={() => discard(row).catch(onError)}>Confirm discard</button><button onClick={() => setConfirm(false)}>Cancel</button></> :
-        <button onClick={() => setConfirm(true)}>Discard local copy</button>}</>}
+    <Metadata item={item} zone={zone} includeDay/>
+    <Original item={item}/>
+    {row.memory.initial_review?.text !== undefined && <details><summary>Saved review</summary>
+      <p className="original">{row.memory.initial_review.text}</p><CopyText text={row.memory.initial_review.text} label="Copy saved review"/>
+    </details>}
+    {row.blocked && <p role="alert">{row.blocked} Automatic retry stopped.</p>}
+    <div className="entry-actions"><CopyText text={originalOf(row.memory)} label="Copy original"/>
+      {confirm ? <><strong>Remove this copy from this device’s delivery queue? A copy already received by the server stays in the journal.</strong>
+        <button className="danger" disabled={syncing || busy} onClick={async () => {
+          setBusy(true)
+          try { await discard(row) } catch (cause) { onError(cause) } finally { setBusy(false) }
+        }}>Confirm discard</button><button onClick={() => setConfirm(false)} disabled={busy}>Cancel</button></>
+        : <button onClick={() => setConfirm(true)} disabled={syncing}>Discard local copy</button>}
+    </div>
   </article>
 }
 
@@ -99,12 +128,4 @@ export function QuarantineEntry({ item, forget, onError }: { item: Quarantined, 
     {confirm ? <><button className="danger" onClick={() => forget(item).catch(onError)}>Confirm removal</button><button onClick={() => setConfirm(false)}>Cancel</button></> :
       <button onClick={() => setConfirm(true)}>Remove unreadable copy</button>}
   </article>
-}
-
-export function Timeline({ items, discard, ...actions }: Actions & { items: TimelineItem[] }) {
-  return <section className="panel cluster" aria-label="Day timeline">
-    {items.map(item => item.kind === 'local'
-      ? <LocalEntry key={itemId(item)} row={item.row} zone={actions.zone} discard={discard} onError={actions.onError}/>
-      : <Entry key={itemId(item)} item={item.record} {...actions}/>)}
-  </section>
 }

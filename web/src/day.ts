@@ -1,21 +1,25 @@
-import { chronological, displayText, journalDay, type MemoryCreate, type MemoryRecord } from './memories.ts'
+import { chronological, journalDay, matchesOriginal, originalOf, type MemoryCreate, type MemoryRecord } from './memories.ts'
 import type { Queued } from './queue.ts'
 
 export type TimelineItem = { kind: 'synced', record: MemoryRecord } | { kind: 'local', row: Queued }
 
-const memoryOf = (item: TimelineItem): MemoryCreate | MemoryRecord => item.kind === 'synced' ? item.record : item.row.memory
+export const memoryOf = (item: TimelineItem): MemoryCreate | MemoryRecord => item.kind === 'synced' ? item.record : item.row.memory
 export const itemId = (item: TimelineItem) => memoryOf(item).id
 export const itemTime = (item: TimelineItem) => memoryOf(item).captured_at
-export const itemText = (item: TimelineItem) => displayText(memoryOf(item))
-export const archiveStatus = (record: MemoryRecord) => record.assets.length ? 'In journal' : 'Synced'
+export const itemText = (item: TimelineItem) => originalOf(memoryOf(item))
 
-/** Server records for the day, with unacknowledged local rows from the same journal day taking their place. */
+/** Show one journal card per ID. A rejected local copy is still available in Settings. */
 export function dayItems(records: MemoryRecord[], pending: Queued[], day: string, zone: string): TimelineItem[] {
-  const local = pending.filter(row => journalDay(row.memory.captured_at, zone) === day)
-  const ids = new Set(local.map(row => row.memory.id))
-  const items: TimelineItem[] = [
-    ...records.filter(record => !ids.has(record.id)).map(record => ({ kind: 'synced' as const, record })),
-    ...local.map(row => ({ kind: 'local' as const, row })),
-  ]
-  return chronological(items, itemTime, itemId)
+  const items = new Map<string, TimelineItem>()
+  for (const record of records) {
+    if (journalDay(record.captured_at, zone) === day) items.set(record.id, { kind: 'synced', record })
+  }
+  for (const row of pending) {
+    if (!Number.isFinite(Date.parse(row.memory.captured_at)) || journalDay(row.memory.captured_at, zone) !== day) continue
+    const existing = items.get(row.memory.id)
+    if (!existing || (existing.kind === 'synced' && !row.blocked && matchesOriginal(existing.record, row.memory))) {
+      items.set(row.memory.id, { kind: 'local', row })
+    }
+  }
+  return chronological([...items.values()], itemTime, itemId)
 }

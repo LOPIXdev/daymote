@@ -1,6 +1,7 @@
 import { ApiError, request, requiresLogin } from './api.ts'
 import {
-  UUID, currentNote, instant, methods, sources, transcriptOf, type MemoryCreate, type MemoryRecord, type Revision,
+  UUID, assetLabels, currentNote, journalDay, matchesOriginal, methods, sources,
+  type AssetMetadata, type MemoryCreate, type MemoryRecord, type Revision,
 } from './memories.ts'
 
 const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/
@@ -19,6 +20,13 @@ function id(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value)
 }
 
+function assetMetadata(value: unknown): value is AssetMetadata {
+  const asset = value as Partial<AssetMetadata> | null
+  return !!asset && id(asset.id) && typeof asset.kind === 'string' && Object.hasOwn(assetLabels, asset.kind)
+    && typeof asset.display_filename === 'string' && typeof asset.mime_type === 'string'
+    && version(asset.size_bytes) && asset.state === 'ready'
+}
+
 export function revision(value: unknown): Revision {
   const r = value as Partial<Revision> | null
   if (!r || !id(r.id) || !['manual', 'accepted'].includes(r.kind as string) || typeof r.provenance !== 'string'
@@ -35,7 +43,7 @@ export function memoryRecord(value: unknown): MemoryRecord {
     || !r.capture_method || !Object.hasOwn(methods, r.capture_method) || !r.source || !Object.hasOwn(sources, r.source)
     || !optionalText(r.original_text) || !optionalText(r.original_transcript) || !optionalText(r.original_note)
     || !Array.isArray(r.transcript_segments) || !r.transcript_segments.every(segment => typeof segment === 'string')
-    || !Array.isArray(r.assets) || r.state !== 'ready' || !version(r.version)
+    || !Array.isArray(r.assets) || !r.assets.every(assetMetadata) || r.state !== 'ready' || !version(r.version)
     || !(r.original_audio_asset_id === null || id(r.original_audio_asset_id))) {
     throw new Error('Invalid memory response')
   }
@@ -43,44 +51,56 @@ export function memoryRecord(value: unknown): MemoryRecord {
   return r as MemoryRecord
 }
 
-function sameList(left: string[], right: string[]) {
-  return left.length === right.length && left.every((value, index) => value === right[index])
-}
-
 /** Accepts only an acknowledgement for this exact identity and original content. */
 export async function createMemory(csrf: string, item: MemoryCreate): Promise<MemoryRecord> {
   const response = await request('/memories', 'POST', csrf, item)
   const result = memoryRecord(await response.json())
-  if (![200, 201].includes(response.status) || result.id !== item.id || instant(result.captured_at) !== instant(item.captured_at)
-    || result.capture_method !== item.capture_method || result.source !== item.source
-    || result.original_text !== (item.original_text ?? null) || result.original_transcript !== (transcriptOf(item) ?? null)
-    || !sameList(result.transcript_segments, item.transcript_segments ?? []) || result.original_note !== (item.original_note ?? null)
+  if (![200, 201].includes(response.status) || !matchesOriginal(result, item)
     || result.version < (item.initial_review ? 1 : 0)) {
     throw new Error('Unrecognized memory acknowledgement')
   }
   return result
 }
 
-/** Reads every page of one journal day. The server bounds each page; the client bounds the page count. */
-export async function listDay(csrf: string, day: string): Promise<{ zone: string, items: MemoryRecord[] }> {
+async function dayPage(csrf: string, day: string, limit: number, cursor: string | null, signal?: AbortSignal) {
+  const query = new URLSearchParams({ day, limit: String(limit) })
+  if (cursor) query.set('cursor', cursor)
+  const data = await (await request('/memories?' + query, 'GET', csrf, undefined, signal)).json()
+  if (!data || typeof data.journal_zone !== 'string' || data.from_day !== day || data.to_day !== day
+    || !Array.isArray(data.items) || data.items.length > limit
+    || !(data.next_cursor === null || (typeof data.next_cursor === 'string' && data.next_cursor.length > 0))) {
+    throw new Error('Invalid journal response')
+  }
+  const zone: string = data.journal_zone
+  journalDay(new Date(), zone) // Reject an unrecognized zone before applying it to the workspace.
+  return { zone, items: data.items.map(memoryRecord) as MemoryRecord[], cursor: data.next_cursor as string | null }
+}
+
+export async function readJournalZone(csrf: string, day: string, signal: AbortSignal) {
+  return (await dayPage(csrf, day, 1, null, signal)).zone
+}
+
+/** Read one journal day, with a limit on both page size and page count. */
+export async function listDay(csrf: string, day: string, signal?: AbortSignal): Promise<{ zone: string, items: MemoryRecord[] }> {
   const items: MemoryRecord[] = []
   let cursor: string | null = null
   let zone: string | null = null
   for (let page = 0; page < MAX_DAY_PAGES; page++) {
-    const query = new URLSearchParams({ day, limit: '100' })
-    if (cursor) query.set('cursor', cursor)
-    const data = await (await request('/memories?' + query, 'GET', csrf)).json()
-    if (!data || typeof data.journal_zone !== 'string' || (zone !== null && data.journal_zone !== zone)
-      || data.from_day !== day || data.to_day !== day || !Array.isArray(data.items)
-      || !(data.next_cursor === null || typeof data.next_cursor === 'string')) {
-      throw new Error('Invalid timeline response')
-    }
-    zone = data.journal_zone as string
-    items.push(...data.items.map(memoryRecord))
-    cursor = data.next_cursor
+    const result = await dayPage(csrf, day, 100, cursor, signal)
+    if (zone !== null && result.zone !== zone) throw new Error('Invalid journal response')
+    zone = result.zone
+    items.push(...result.items)
+    cursor = result.cursor
     if (!cursor) return { zone, items }
   }
-  throw new Error('This day has more entries than the timeline can show.')
+  throw new Error('This day has more entries than the journal can show.')
+}
+
+export async function readMemory(csrf: string, memoryId: string, signal: AbortSignal) {
+  const response = await request(`/memories/${memoryId}`, 'GET', csrf, undefined, signal)
+  const record = memoryRecord(await response.json())
+  if (record.id !== memoryId) throw new Error('Invalid entry response')
+  return record
 }
 
 export async function readRevision(csrf: string, memoryId: string, revisionId: string) {

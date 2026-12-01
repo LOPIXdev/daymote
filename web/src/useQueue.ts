@@ -13,6 +13,7 @@ export function useQueue(session: Session, acknowledge: (record: MemoryRecord) =
   const timer = useRef<number | undefined>(undefined)
   const backoff = useRef(2000)
   const running = useRef(false)
+  const discarding = useRef(false)
   const rerun = useRef(false)
   const alive = useRef(true)
   const revision = useRef(0)
@@ -27,7 +28,7 @@ export function useQueue(session: Session, acknowledge: (record: MemoryRecord) =
 
   const retry = useCallback(async function deliver(): Promise<void> {
     window.clearTimeout(timer.current)
-    if (running.current) { rerun.current = true; return }
+    if (running.current || discarding.current) { rerun.current = true; return }
     running.current = true
     setSyncing(true)
     try {
@@ -40,6 +41,7 @@ export function useQueue(session: Session, acknowledge: (record: MemoryRecord) =
           let result: MemoryRecord
           try { result = await createMemory(session.csrf, row.memory) }
           catch (error) {
+            if (!active()) return
             const reason = terminalReason(error)
             if (!reason) throw error
             await queue.block(row, reason)
@@ -99,7 +101,18 @@ export function useQueue(session: Session, acknowledge: (record: MemoryRecord) =
     }
   }
   return { pending, quarantined, ready, syncing, retry, accept, discard: async (row: Queued) => {
-    if (row.blocked && active()) { await queue.remove(row); await load() }
+    if (!active() || row.owner !== session.owner) return
+    if (running.current || discarding.current) throw new Error('Wait for the current delivery check, then try discarding again.')
+    discarding.current = true
+    setSyncing(true)
+    try { await queue.remove(row); await load() }
+    finally {
+      discarding.current = false
+      if (active()) {
+        setSyncing(false)
+        if (rerun.current) void retry()
+      }
+    }
   }, forget: async (item: Quarantined) => {
     if (active()) { await queue.forget(item); await load() }
   } }

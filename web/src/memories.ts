@@ -28,6 +28,16 @@ export type Revision = {
   note: string | null
 }
 
+export const assetLabels = { image: 'Photo', audio: 'Audio', video: 'Video' } as const
+export type AssetMetadata = {
+  id: string
+  kind: keyof typeof assetLabels
+  display_filename: string
+  mime_type: string
+  size_bytes: number
+  state: 'ready'
+}
+
 export type MemoryRecord = {
   id: string
   captured_at: string
@@ -41,7 +51,7 @@ export type MemoryRecord = {
   transcript_segments: string[]
   original_note: string | null
   original_audio_asset_id: string | null
-  assets: unknown[]
+  assets: AssetMetadata[]
   state: 'ready'
   version: number
   current_revision: Revision | null
@@ -55,8 +65,8 @@ export function beginDraft(): Draft {
   return { id: crypto.randomUUID(), captured_at: new Date().toISOString() }
 }
 
-export function textMemory(draft: Draft, text: string): MemoryCreate {
-  return { ...draft, capture_method: 'text', source: 'web', original_text: text }
+export function textMemory(draft: Draft, text: string, note = ''): MemoryCreate {
+  return { ...draft, capture_method: 'text', source: 'web', original_text: text, ...(note ? { original_note: note } : {}) }
 }
 
 export function transcriptOf(memory: MemoryCreate): string | undefined {
@@ -69,11 +79,6 @@ export function originalOf(memory: MemoryCreate | MemoryRecord): string {
   return memory.original_text ?? transcriptOf(memory) ?? ''
 }
 
-export function displayText(memory: MemoryCreate | MemoryRecord): string {
-  if ('received_at' in memory) return memory.current_revision?.text ?? originalOf(memory)
-  return memory.initial_review?.text ?? originalOf(memory)
-}
-
 export function currentNote(record: MemoryRecord): string | null {
   return record.current_revision ? record.current_revision.note : record.original_note
 }
@@ -82,10 +87,19 @@ export function validText(text: string) {
   return /[^\p{White_Space}\u001c-\u001f]/u.test(text) && !/[\ud800-\udfff]/u.test(text) && Array.from(text).length <= 10000
 }
 
-// API timestamps retain microseconds, including at the ten-minute boundary.
+// Keep the API's microsecond ordering when records share a millisecond.
 export function instant(stamp: string) {
   const fraction = /\.(\d+)/.exec(stamp)?.[1] ?? ''
   return BigInt(Date.parse(stamp)) * 1000n + BigInt(fraction.padEnd(6, '0').slice(3, 6))
+}
+
+export function matchesOriginal(record: MemoryRecord, item: MemoryCreate) {
+  const segments = item.transcript_segments ?? []
+  return record.id === item.id && Number.isFinite(Date.parse(item.captured_at))
+    && instant(record.captured_at) === instant(item.captured_at) && record.capture_method === item.capture_method
+    && record.source === item.source && record.original_text === (item.original_text ?? null)
+    && record.original_transcript === (transcriptOf(item) ?? null) && record.original_note === (item.original_note ?? null)
+    && record.transcript_segments.length === segments.length && segments.every((value, i) => record.transcript_segments[i] === value)
 }
 
 export function chronological<T>(items: T[], at: (item: T) => string, id: (item: T) => string): T[] {
