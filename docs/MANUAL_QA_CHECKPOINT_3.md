@@ -20,8 +20,8 @@ These results were observed manually by the owner within the scope they exercise
 | Offline capture and reconnect synchronization | Passed |
 | Manual journal revisions, original preservation, date navigation, Copy day, deletion | Passed |
 | Responsive navigation | Passed |
-| Screenshot paste (Win+Shift+S, then Ctrl+V in the Media capture area) | **Failed: MQA-01** |
-| Playback readiness after audio upload | **Failed: MQA-02**. F5 recovered |
+| Screenshot paste (Win+Shift+S, then Ctrl+V in the Media capture area) | Failed at `38a0d42` (MQA-01). **Passed on owner retest of the SFIX.1 build** |
+| Playback readiness after audio upload | Failed at `38a0d42` (MQA-02); F5 recovered. **Passed on owner retest of the SFIX.1 build** |
 
 ### Not verified at this checkpoint
 
@@ -32,7 +32,11 @@ These remain open. Their deferred QA IDs are unchanged.
 - An actual OS dictation engine. Only keyboard input into the Dictation field was observed.
 - Revision restore and cancel, and manual revision conflict handling.
 - Firefox and Safari.
-- Real Windows clipboard paste with the SFIX.1 build. This is pending the owner retest below.
+- Real clipboard paste and worker recovery in an installed desktop PWA, Safari or iOS. The retest covered desktop Chrome in an ordinary tab only.
+
+### Final UX design note
+
+The owner asked for direct microphone shortcuts, such as starting an audio recording from a single control. This is a design note for final UX work. It was not an SFIX.1 requirement and was not implemented.
 
 ## MQA-01: real screenshot paste fails
 
@@ -79,10 +83,21 @@ Backend, Android and native suites were not run. SFIX.1 changes only web client 
 
 | Finding | Status |
 | --- | --- |
-| MQA-01 | Fixed in the working tree with Chromium keyboard-paste regression. **Pending owner retest** with a real Win+Shift+S capture |
-| MQA-02 | Fixed in the working tree with hard-reload regression. **Pending owner retest** in desktop Chrome |
+| MQA-01 | **Resolved.** Fixed with a Chromium keyboard-paste regression. The owner's manual retest with a real Win+Shift+S capture passed |
+| MQA-02 | **Resolved.** Fixed with a hard-reload regression. The owner's manual retest of playback recovery passed |
 
-## Owner retest (two findings only)
+## Owner retest result
+
+The owner reported that both retests passed. They used a fresh isolated production build of the SFIX.1 changes, since committed unchanged as `fd4c0f5`, under the ignored folder `data/sfix1-retest-4322b294`: version `daymote-shell-e46608c827d005df`, `127.0.0.1:18478`, an empty SQLite database and media root, a per-run credential and a dedicated Chrome profile. Codex's checkpoint-3 environment was neither reused nor read.
+
+- **MQA-01: passed.** A real Windows screenshot paste reached the existing review and staging pipeline.
+- **MQA-02: passed.** Playback recovered without a manual reload.
+
+These are owner-observed results in desktop Chrome on Windows 11 in an ordinary tab. After the retest, both disposable environments were shut down through their stop request: `checkpoint-3-0e82eec5` and `sfix1-retest-4322b294`. Both wrote `stopped.txt`, deleted their credential file and released ports 18476 and 18478. No service or QA Chrome process remained. The folders remain under the ignored `data/` directory for the owner to delete.
+
+The procedure below is kept for reference.
+
+## Owner retest procedure (two findings only)
 
 Use only non-personal content, such as a screenshot of an empty Notepad window and a few seconds of silence or a tone. The steps rebuild the existing checkpoint folder's production build from the SFIX.1 working tree. The existing QA journal and media remain in that folder.
 
