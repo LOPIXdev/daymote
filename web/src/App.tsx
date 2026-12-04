@@ -48,7 +48,12 @@ export function App() {
     if (!('serviceWorker' in navigator)) { setShellMessage('Offline reopening is unavailable in this browser context.'); return }
     navigator.serviceWorker.register('/sw.js')
       .then(() => navigator.serviceWorker.ready)
-      .then(() => setShellMessage('The offline app shell is ready on this device.'))
+      .then(registration => {
+        setShellMessage('The offline app shell is ready on this device.')
+        // After a hard reload the active worker does not control this page. Ask it to claim
+        // the page. usePlaybackAccess follows the resulting controllerchange.
+        if (!navigator.serviceWorker.controller) registration.active?.postMessage({ kind: 'daymote-claim' })
+      })
       .catch(() => setShellMessage('The offline app shell could not be installed. Open Daymote online and reload to try again.'))
   }, [])
 

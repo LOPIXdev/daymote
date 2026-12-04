@@ -14,6 +14,13 @@ self.addEventListener('activate', event => {
   })())
 })
 
+// A hard reload bypasses the worker for that document, and activation does not run again.
+// The window asks the already active worker to claim it, so playback recovers without a reload.
+self.addEventListener('message', event => {
+  if (event.data?.kind !== 'daymote-claim' || event.source?.type !== 'window') return
+  event.waitUntil(self.clients.claim().catch(() => undefined))
+})
+
 // Native players cannot attach the required CSRF header. Ask the exact requesting
 // window to authorize each range. Credentials exist only for this fetch.
 const originalPath = /^\/api\/v1\/memories\/[0-9a-f-]{36}\/assets\/[0-9a-f-]{36}\/content$/

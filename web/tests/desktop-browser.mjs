@@ -130,6 +130,33 @@ export async function verifyDesktop(context, origin, credential, root, phoneHead
     assert.equal(await input(target, 'paste', [{ name: 'shape.svg', type: 'image/svg+xml', bytes: Buffer.from('<svg></svg>') }]), true)
     await page.getByRole('alert').filter({ hasText: 'Unsupported format' }).waitFor()
 
+    // MQA-01: Chromium's own keyboard paste from its clipboard after a pointer click on the
+    // area's text. The caret then sits in a child element, so the event targets that child.
+    // This is the browser paste path, not a Windows Snipping Tool capture.
+    await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 64
+      canvas.height = 32
+      const draw = canvas.getContext('2d')
+      draw.fillStyle = '#607c67'
+      draw.fillRect(0, 0, 64, 32)
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+    })
+    await target.getByText('Paste an image or drop a file', { exact: true }).click()
+    assert.equal(await target.evaluate(node => node === document.activeElement), true)
+    await page.keyboard.press('ControlOrMeta+V')
+    await page.getByRole('img', { name: 'Selected photo preview' }).waitFor()
+    assert.match(await page.locator('.attachment-name').textContent(), /^screenshot\.png · /)
+    const reviewNote = page.getByLabel('Optional note')
+    await page.evaluate(() => navigator.clipboard.writeText('Ordinary pasted note'))
+    await reviewNote.click()
+    await page.keyboard.press('ControlOrMeta+V')
+    assert.equal(await reviewNote.inputValue(), 'Ordinary pasted note')
+    await button('Remove attachment').click()
+    await target.waitFor()
+    assert.equal(posts.length, 1)
+
     await page.clock.setFixedTime(stamp('15'))
     assert.equal(await input(target, 'paste', [screenshot]), true)
     const preview = page.getByRole('img', { name: 'Selected photo preview' })
@@ -181,7 +208,16 @@ export async function verifyDesktop(context, origin, credential, root, phoneHead
     await page.clock.setFixedTime(new Date())
     await exact(audio, audioBytes)
     await exact(video, videoBytes)
+    // MQA-02: a hard reload bypasses the worker for the new document. Playback must recover
+    // without another reload once the page asks the active worker to claim it.
+    await page.addInitScript(() => { window.initialController = !!navigator.serviceWorker.controller })
+    const cdp = await context.newCDPSession(page)
+    await cdp.send('Page.reload', { ignoreCache: true })
+    await cdp.detach()
+    await page.waitForFunction(() => window.initialController === false)
+    await page.waitForFunction(() => !!navigator.serviceWorker.controller)
     await archive()
+    assert.equal(await page.getByText('Playback needs the Daymote service worker.', { exact: false }).count(), 0)
     await card(video.id).waitFor()
     assert.deepEqual(await page.locator('.journal-cards .entry').evaluateAll(rows => rows.map(row => row.dataset.id)),
       [textRecord.id, image.id, audio.id, video.id])

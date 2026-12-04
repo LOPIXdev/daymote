@@ -9,6 +9,9 @@ import { recordingFormat, useAudioRecorder } from './useAudioRecorder'
 
 type Selection = { draft: MediaDraft, input: MediaInput }
 
+const editableTarget = (target: EventTarget) => target instanceof HTMLElement
+  && (target.isContentEditable || !!target.closest('input, textarea, select'))
+
 function Preview({ input }: { input: MediaInput }) {
   const [url, setUrl] = useState('')
   const [failed, setFailed] = useState(false)
@@ -110,7 +113,10 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
     {!selection && recorder.state === 'idle' && <>
       {canStage && <div className="capture-target" tabIndex={0} role="group" aria-label="Paste or drop an attachment" aria-describedby="capture-target-hint"
         aria-busy={busy} ref={target} onPaste={event => {
-          if (event.target !== event.currentTarget || locked.current) return
+          // A pointer click leaves the browser's caret in this area's text, so a real paste
+          // targets a child element rather than the focused area. Accept the area and its
+          // non-editable children. Editable fields keep their ordinary paste.
+          if (locked.current || editableTarget(event.target)) return
           const data = event.clipboardData
           const items = Array.from(data.items)
           const files = data.files.length ? Array.from(data.files) : items.flatMap(item => {
