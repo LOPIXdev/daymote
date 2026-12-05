@@ -49,6 +49,129 @@ handle /api/v1/* {
 
 The API process stays single-worker with its own body limits. Proxy `/health` and `/api/v1` to the supervised loopback API. Keep credentials, database storage, the media root and backups outside the web root. The API holds an exclusive database sidecar lock and an exclusive lock on the media marker through shutdown. Keep both lock paths stable. Stop the API before taking a coordinated SQLite and originals snapshot or running explicit reconciliation. [Storage maintenance and restore](storage-maintenance.md) · [Deferred QA](DEFERRED_QA_REGISTER.md)
 
+## Production operation runbook
+
+SP7.2 consolidates the hosted-operation steps. Nothing here has been deployed. TLS, the proxy and the host supervisor remain DQA-005. The [security baseline](security-baseline.md) records the review behind these rules.
+
+**Environment.** Set these in the supervisor's process environment, never in a tracked file or a client build. Placeholders only:
+
+```text
+DAYMOTE_DB_PATH=<private-volume>/daymote/daymote.sqlite3
+DAYMOTE_MEDIA_ROOT=<private-volume>/daymote/daymote-media
+DAYMOTE_OWNER_SECRET=<43–128 URL-safe characters from a CSPRNG>
+DAYMOTE_SECURE_COOKIE=true
+DAYMOTE_WEB_ORIGIN=https://<dedicated-daymote-host>
+DAYMOTE_JOURNAL_ZONE=<IANA zone>
+DAYMOTE_MEDIA_QUOTA_BYTES=<bytes, at least 167772160>
+DAYMOTE_MEDIA_STAGING_QUOTA_BYTES=<bytes, at least 83886080>
+DAYMOTE_AI_PROVIDER=        # empty keeps AI disabled until DQA-014 is approved
+```
+
+**Build and start.**
+
+1. Build `web/dist` with `npm.cmd --prefix web ci` and `npm.cmd --prefix web run build`.
+2. Install the pinned Python requirements into a dedicated virtual environment.
+3. Have the supervisor run `python -m backend.run` from the repository root as an unprivileged service account. It binds `127.0.0.1:18470` with one worker, no access log, and trusts forwarded headers only from `127.0.0.1`.
+4. Run exactly one API process per store. A second process exits with "Daymote storage is in use".
+
+**Same-origin proxy boundary.**
+
+- Terminate TLS for the one dedicated origin.
+- Serve `web/dist` and proxy only `/health` and `/api/v1/*` to the loopback API. Apply the body limits and timeouts above.
+- Never publish the API port, the database, the media root or backups.
+- The API adds no CORS. Do not add CORS at the proxy.
+- Add browser security headers and a login rate limit at the proxy. They are unverified starting points to check on the host, for example:
+
+```text
+header {
+    Strict-Transport-Security "max-age=31536000"
+    Content-Security-Policy "frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+    X-Content-Type-Options nosniff
+    Referrer-Policy no-referrer
+}
+```
+
+Caddy's standard build has no rate limiter. Use a vetted module or the host firewall for `POST /api/v1/auth/login`.
+
+**Private volume and disk.**
+
+- Put the database, its journal and lock sidecars and the media root on one private local volume. Restrict ACLs to the service account.
+- Use volume encryption according to the host decision (DQA-005, DQA-007).
+- Keep free space for:
+  - the media quota;
+  - the staging quota;
+  - the 64 MiB reserve the API enforces;
+  - SQLite working space;
+  - at least two verified snapshot pairs.
+- When space runs low, uploads fail with `507 insufficient_storage` or `quota_exceeded`. The memory stays Pending on the client. None of these failures marks a record ready.
+
+**Backup and restore.**
+
+- Stop the API and pause the supervisor's automatic restart.
+- Run `backend.backup reconcile`, `create` and `verify` with explicit paths.
+- Restore only into a fresh separate directory, then verify it. See [storage maintenance](storage-maintenance.md).
+- Never restore over a live store.
+- A snapshot is a point-in-time copy: deleting live data does not remove it from earlier snapshots. Dispose of old snapshots according to the host retention policy.
+
+**Provisioning.**
+
+- With the API running or stopped, `python -m backend.admin --db <path> issue-device phone|capture --days <1–365>` prints a token once to private stdout. Transfer it to the device directly.
+- `list-devices` shows IDs, roles, expiries and revocations only.
+- `revoke-device <id>` takes effect on the next request.
+- To rotate the owner secret, stop the API, replace the secret and restart. Earlier browser sessions become invalid.
+
+**Log hygiene.**
+
+- The API logs counts, variable names and exception type names, never secrets, tokens, text or filenames.
+- Keep it that way at the proxy:
+  - disable request-body logging;
+  - do not log `Authorization` or `Cookie` headers;
+  - set a short retention for access logs, whose paths contain only UUIDs.
+
+**Startup failures.** Each of these exits before serving, and the stored file is unchanged:
+
+- an unsupported or newer schema;
+- an incomplete schema;
+- a file that is not a database;
+- a read-only database;
+- an unusable or unsafe media root;
+- invalid quotas, origin, cookie mode or owner secret.
+
+Fix the configuration or restore from a verified snapshot. Do not edit the SQLite file by hand. Invalid AI settings only disable AI and are logged by variable name.
+
+**Restart.** A forced stop is safe. The next start does three things:
+
+- reconciles interrupted uploads;
+- marks unfinished AI requests as interrupted, without repeating them;
+- keeps device tokens and unexpired owner sessions.
+
+Ready-original integrity problems are logged as counts at startup and fail the affected media request with `original_unavailable`.
+
+**Development and production differ in:**
+
+- loopback HTTP (`DAYMOTE_SECURE_COOKIE=false` with a loopback origin);
+- the Vite proxy;
+- `--lan-debug`, which uses temporary data and a one-hour token.
+
+These are for disposable local use only.
+
+**Debug and release APKs.**
+
+- Debug APKs allow cleartext only to loopback or private IPv4 addresses and are debuggable. Use them only with disposable local backends.
+- Release builds deny cleartext, debugging and backup. `tools/check_release_manifests.py` checks the merged release manifests after `:mobile:processReleaseMainManifest :wear:processReleaseMainManifest :mobile:processDebugMainManifest :wear:processDebugMainManifest`.
+- Release signing is DQA-006.
+
+**Local production-like check.** `.\.venv\Scripts\python.exe tools\production_like_check.py` runs the real entry point on port 18470 with a temporary store and generated synthetic credentials. It checks:
+
+- Secure cookie attributes and refusal of another origin;
+- the CLI token flow;
+- the single-process lock;
+- a forced stop and restart;
+- owner-secret rotation;
+- that output contains no secrets.
+
+It uses no TLS and contacts no external host.
+
 ## Android builds
 
 Point `JAVA_HOME` at a JDK 17 installation and `ANDROID_HOME` at the SDK with platform 35. From `android/`, use `./gradlew.bat :mobile:assembleDebug :wear:assembleDebug` on Windows. The modules produce independent debug packages under their respective `build/outputs/apk/debug/` directories. Both clients start without a configured API destination. Connection provisioning uses the authorized Daymote HTTPS API URL ending in `/api/v1` and the app's scoped device token.
@@ -66,6 +189,8 @@ SP1.3 verified these installed or resolved versions against `backend/requirement
 | Android | Microsoft OpenJDK 17.0.21.1+2, Gradle 8.13, Android Gradle Plugin 8.13.2, project Kotlin plugin 2.2.21, SDK platform and Build Tools 35 / 35.0.0. APK metadata confirmed minSdk 31 and targetSdk 35. |
 
 Run the backend and web checks from the repository root. The backend run includes the SP7.1 cross-client integration test (`backend/tests/test_integration.py`). It starts `backend.tests.ai_harness:app` as a subprocess on a free loopback port with a temporary database, media root and credentials. It exercises every scenario over real sockets and briefly writes about 160 MiB of synthetic media to reach the configured minimum quota. It never reads `DAYMOTE_*` values from the calling environment. The browser suite requires both browser-test loopback ports to be free and the production build to exist. It starts and shuts down its own API and preview, using a temporary SQLite database, generated credentials and a headless Chromium profile.
+
+SP7.2 adds `backend/tests/test_security.py` to the backend run. It covers the full route authorization matrix, CORS and private error bodies, fail-closed startup, a snapshot restore into a fresh path with two restarts, disk-full during an HTTP upload, a dense day and log redaction. It prints one `OBSERVED dense day` timing line, which is an observation and not a threshold. `tools/production_like_check.py` and `tools/check_release_manifests.py` are separate local checks. See the [security baseline](security-baseline.md).
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
