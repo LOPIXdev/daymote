@@ -278,7 +278,9 @@ export async function verifyDesktop(context, origin, credential, root, phoneHead
     assert.deepEqual(await detachedPlayer.evaluate(player => [player.paused, player.getAttribute('src')]), [true, null])
     await detachedPlayer.dispose()
     await page.route(content(image), route => route.fulfill({ status: 500, body: '' }))
-    await button('Refresh').click()
+    // Wait for the entry reload so the failure below belongs to the refreshed card, not the one it replaces.
+    await Promise.all([page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/memories/' + image.id)
+      && response.request().method() === 'GET' && response.ok()), button('Refresh').click()])
     await page.getByText('Photo unavailable.', { exact: false }).waitFor()
     await page.unroute(content(image))
     await button('Retry photo').click()

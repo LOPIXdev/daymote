@@ -16,6 +16,7 @@ import { verifyCapture } from './capture-browser.mjs'
 import { verifyDesktop } from './desktop-browser.mjs'
 import { verifyJournal } from './journal-browser.mjs'
 import { verifyRefinement } from './refine-browser.mjs'
+import { verifyIntegration } from './integration-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -713,6 +714,7 @@ try {
   await verifyDesktop(context, origin, rotated, root, phoneHeaders)
   await verifyJournal(context, origin, rotated, phoneHeaders)
   await verifyMedia(context, origin, rotated)
+  await verifyIntegration(context, origin, rotated, phoneHeaders, bearer(await issueDevice('phone')), wearHeaders, root)
   await service()
   await startBackend(rotated, primaryDb, 'backend.tests.ai_harness:app')
   await verifyRefinement(context, origin, rotated, phoneHeaders, wearHeaders, `http://127.0.0.1:${apiPort}/test-harness/ai`, root)
