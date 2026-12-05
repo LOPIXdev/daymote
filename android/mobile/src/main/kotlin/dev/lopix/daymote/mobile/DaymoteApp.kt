@@ -338,7 +338,8 @@ private fun ConnectionPane(workspace: MobileWorkspace) {
             Text("Pending entries stay with their Daymote workspace and API URL.")
             OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(), enabled = !workspace.busy,
                 label = { Text("API URL") }, placeholder = { Text("https://example.com/api/v1") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                // Routes are case-sensitive: keyboard autocorrection must not rewrite /api/v1 (as the Wear field already prevents).
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
             OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), enabled = !workspace.busy,
                 label = { Text("Device token") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
