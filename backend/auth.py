@@ -26,6 +26,7 @@ class Permission(Enum):
     EDIT = "edit"
     DELETE = "delete"
     READ_MEDIA = "read_media"
+    REFINE = "refine"  # AI refinement, proposals and decisions. Owner browser session only.
 
 
 DEVICE_PERMISSIONS = {

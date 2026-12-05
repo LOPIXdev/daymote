@@ -129,42 +129,8 @@ class MemoryStore:
             return dict(row) if row is not None else None
 
     def write_revision(self, owner_id: str, memory_id: UUID, revision: RevisionWrite) -> dict:
-        parent = (owner_id, str(memory_id))
         with self.storage.connection(write=True) as db:
-            current = memory_record(db, parent, include_pending=False)
-            if current is None:
-                raise LookupError("Ready memory does not exist.")
-            if current["version"] != revision.expected_version:
-                raise RevisionConflict("Memory version has changed.")
-            if revision_record(db, parent, str(revision.id)) is not None:
-                raise RevisionConflict("Revision ID is already in use.")
-
-            source_id = current["current_revision_id"]
-            proposal_id = None
-            text, note = revision.text, revision.note
-            provenance = revision.provenance or "owner_manual"
-            if revision.kind == "accepted":
-                proposal_id = str(revision.proposal_id)
-                proposal = revision_record(db, parent, proposal_id)
-                if proposal is None or proposal["kind"] != "ai_proposal":
-                    raise LookupError("Proposal does not exist.")
-                if (proposal["input_version"], proposal["source_revision_id"]) != (revision.expected_version, source_id):
-                    raise RevisionConflict("Proposal was generated from a different version.")
-                text, note, provenance = proposal["text"], proposal["note"], "owner_acceptance"
-
-            version = None if revision.kind == "ai_proposal" else revision.expected_version + 1
-            row = db.execute("""
-                INSERT INTO memory_revisions (
-                    owner_id, memory_id, id, kind, provenance, input_version, source_revision_id, proposal_id,
-                    result_version, created_at, text, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
-                """, (
-                    *parent, str(revision.id), revision.kind, provenance, revision.expected_version, source_id,
-                    proposal_id, version, utc_stamp(datetime.now(UTC)), text, note,
-                )).fetchone()
-            if version is not None:
-                db.execute("UPDATE memories SET version = ? WHERE owner_id = ? AND id = ?", (version, *parent))
-            return dict(row)
+            return insert_revision(db, (owner_id, str(memory_id)), revision)
 
     def list_day(
         self, owner_id: str, day: date, *, limit: int = 50, after: MemoryCursor | None = None
@@ -304,6 +270,44 @@ def memory_record(
     visibility = "" if include_pending else "AND state = 'ready'"
     row = db.execute(f"{MEMORY_VIEW} WHERE owner_id = ? AND id = ? {visibility}", identity).fetchone()
     return decode_memory(row) if row is not None else None
+
+
+def insert_revision(db: sqlite3.Connection, parent: tuple[str, str], revision: RevisionWrite) -> dict:
+    """Write one immutable revision in the caller's transaction under the expected-version contract."""
+    current = memory_record(db, parent, include_pending=False)
+    if current is None:
+        raise LookupError("Ready memory does not exist.")
+    if current["version"] != revision.expected_version:
+        raise RevisionConflict("Memory version has changed.")
+    if revision_record(db, parent, str(revision.id)) is not None:
+        raise RevisionConflict("Revision ID is already in use.")
+
+    source_id = current["current_revision_id"]
+    proposal_id = None
+    text, note = revision.text, revision.note
+    provenance = revision.provenance or "owner_manual"
+    if revision.kind == "accepted":
+        proposal_id = str(revision.proposal_id)
+        proposal = revision_record(db, parent, proposal_id)
+        if proposal is None or proposal["kind"] != "ai_proposal":
+            raise LookupError("Proposal does not exist.")
+        if (proposal["input_version"], proposal["source_revision_id"]) != (revision.expected_version, source_id):
+            raise RevisionConflict("Proposal was generated from a different version.")
+        text, note, provenance = proposal["text"], proposal["note"], "owner_acceptance"
+
+    version = None if revision.kind == "ai_proposal" else revision.expected_version + 1
+    row = db.execute("""
+        INSERT INTO memory_revisions (
+            owner_id, memory_id, id, kind, provenance, input_version, source_revision_id, proposal_id,
+            result_version, created_at, text, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+        """, (
+            *parent, str(revision.id), revision.kind, provenance, revision.expected_version, source_id,
+            proposal_id, version, utc_stamp(datetime.now(UTC)), text, note,
+        )).fetchone()
+    if version is not None:
+        db.execute("UPDATE memories SET version = ? WHERE owner_id = ? AND id = ?", (version, *parent))
+    return dict(row)
 
 
 def revision_record(db: sqlite3.Connection, parent: tuple[str, str], revision_id: str) -> sqlite3.Row | None:

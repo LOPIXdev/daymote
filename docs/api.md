@@ -16,6 +16,11 @@ SP2.3 makes `/api/v1/memories` the canonical resource and SP2.4 makes it the onl
 | `GET /api/v1/memories/{id}/status` | Any | Own pending uploads and any ready memory | Memories bound to it | `200` media receipt |
 | `POST /api/v1/memories/{id}/finalize` | Any | Own pending uploads and any ready memory | Memories bound to it | `200` verified ready receipt |
 | `GET`/`HEAD /api/v1/memories/{id}/assets/{asset_id}/content` | Read | Read | Denied | `200` or `206` original bytes |
+| `GET /api/v1/ai/status` | Refine | Denied | Denied | `200` configuration status |
+| `POST /api/v1/memories/{id}/refinements` | Refine | Denied | Denied | `201` new outcome, `200` replay, `202` pending replay |
+| `GET /api/v1/memories/{id}/refinements/{request_id}` | Refine | Denied | Denied | `200` request state |
+| `POST /api/v1/memories/{id}/refinements/{request_id}/accept` | Refine | Denied | Denied | `201` accepted revision, `200` replay |
+| `POST /api/v1/memories/{id}/refinements/{request_id}/reject` | Refine | Denied | Denied | `200` rejected request |
 
 Browser reads require the session cookie and `X-CSRF-Token`. Browser mutations also require the configured `Origin`. Supplying an Authorization header selects device authentication. The server takes the owner from the authenticated principal and never from a client field. Denied operations reveal no memory or revision data.
 
@@ -60,7 +65,7 @@ Write a manual revision with a new UUID, the current `expected_version`, and at 
 {"id":"472e07b6-ed05-440c-8853-25dab4d3a14b","expected_version":0,"text":"Revised synthetic thought"}
 ```
 
-The response has `id`, `kind`, `provenance`, `input_version`, nullable `source_revision_id`, `result_version`, UTC `created_at`, and nullable `text` and `note`. A duplicate revision ID or stale version returns `409 revision_conflict`. After a lost revision reply, read the revision by its UUID before deciding whether to retry. Use the item head and `source_revision_id` to follow accepted history. The HTTP write route accepts manual revisions only.
+The response has `id`, `kind`, `provenance`, `input_version`, nullable `source_revision_id`, `result_version`, UTC `created_at`, and nullable `text` and `note`. A duplicate revision ID or stale version returns `409 revision_conflict`. After a lost revision reply, read the revision by its UUID before deciding whether to retry. Use the item head and `source_revision_id` to follow accepted history. The revision write route accepts manual revisions only. AI proposals and their acceptance use the refinement routes below.
 
 An owner or phone deletion records a tombstone even for an unseen ID and returns `204` on repeat. The phone gained the delete grant in SP4.3. Since SP3.1 it also removes the memory's private original and staging files; any file that cannot be removed immediately is cleaned by the next startup reconciliation. Reading the deleted item or its revisions returns a missing response. Delete requests require an empty body.
 
@@ -71,13 +76,42 @@ An owner or phone deletion records a tombstone even for an unseen ID and returns
 | `400` | `unexpected_request_body` | Nonempty delete body |
 | `401` | `unauthorized` | Missing, invalid, expired, revoked or foreign credential |
 | `403` | `insufficient_scope`, `invalid_csrf_token`, `origin_not_allowed` | Operation or browser request denied |
-| `404` | `memory_not_found`, `revision_not_found`, `asset_not_found` | Missing, deleted, not yet readable, or outside the caller's scope |
-| `409` | `memory_id_conflict`, `memory_deleted`, `revision_conflict`, `asset_id_conflict` | Initial payload mismatch, tombstone, stale or duplicate revision, or an asset ID already declared elsewhere. Capture-only create always uses `memory_id_conflict` for a rejected ID. Media `409` codes are listed below. |
+| `404` | `memory_not_found`, `revision_not_found`, `asset_not_found`, `refinement_not_found` | Missing, deleted, not yet readable, or outside the caller's scope |
+| `409` | `memory_id_conflict`, `memory_deleted`, `revision_conflict`, `asset_id_conflict` | Initial payload mismatch, tombstone, stale or duplicate revision, or an asset ID already declared elsewhere. Capture-only create always uses `memory_id_conflict` for a rejected ID. Media `409` codes are listed below. AI refinement adds `refinement_id_conflict`, `refinement_busy` and `refinement_not_acceptable`. |
 | `413` | `request_too_large` | JSON or empty-body route over 262,144 bytes, including streamed input, or a media upload over 80 MiB |
 | `415` | `unsupported_media_type` | POST requires JSON |
-| `422` | `invalid_request`, `invalid_cursor`, `media_limit_exceeded` | Invalid fields, dates, UUIDs or Unicode, invalid pagination cursor, or a manifest over the media policy limits |
+| `422` | `invalid_request`, `invalid_cursor`, `media_limit_exceeded`, `not_refinable`, `source_too_large` | Invalid fields, dates, UUIDs or Unicode, invalid pagination cursor, a manifest over the media policy limits, or a refinement source that is missing or over 12,000 characters |
+| `503` | `ai_disabled` | AI refinement is not configured. No request is recorded |
 
 Original and revision text fields are bounded to 40,000 characters each. Dictation accepts at most 40 segments and a 40,000-character combined transcript. Unknown input fields fail validation. The request body limit applies across all fields in one request. Each asset manifest accepts at most eight declarations.
+
+## AI refinement (SP6.2)
+
+Owner browser session only, with cookie, CSRF and Origin. Phone and capture-only credentials receive `403 insufficient_scope`. `GET /api/v1/ai/status` returns `enabled`, `reason` (`configured`, `not_configured` or `invalid_configuration`), `provider`, `model` and `prompt_version`. [AI contract](ai-contract.md)
+
+Request a refinement with a client UUID, the current accepted version and an optional source:
+
+```json
+{"id":"0d6f5c43-6a43-4c4a-9f27-1f4a8d6c2b19","expected_version":1,"source":"current"}
+```
+
+`source` is `original` (default: the original text or transcript) or `current` (the accepted head text, otherwise the original). The call is synchronous and bounded by the configured provider timeout.
+
+**Response.** Every refinement response, including a replay, is the stored request:
+- identity and source: `id`, `memory_id`, `state`, `source`, `input_version`, nullable `source_revision_id`;
+- provenance: `provider`, `model`, `prompt_version`;
+- times: UTC `started_at`, nullable `finished_at` and `decided_at`;
+- outcome: nullable `failure`, nullable `proposal` (`id`, `text`, `note`), `acceptable`, nullable `accepted_revision_id`;
+- usage: nullable `latency_ms`, `input_tokens` and `output_tokens`.
+
+`state` is one of `pending`, `proposed`, `unchanged`, `failed`, `rejected`, `accepted` or `interrupted`. A provider or validation failure is a terminal `failed` state in a `201` response, not an HTTP error. The journal is unchanged in every case.
+
+**Reconciliation.** Replaying the same request ID never calls the provider again. It returns the stored state with `200`, or `202` while pending. Reusing an ID with another memory, version or source returns `409 refinement_id_conflict`. A stale `expected_version` returns `409 revision_conflict` before any call. A second concurrent call returns `409 refinement_busy`. Read a request with `GET /api/v1/memories/{id}/refinements/{request_id}` after a lost reply.
+
+**Decisions.**
+- Accept with `{"revision_id":"<new UUID>","expected_version":<current>}`. The server writes an `accepted` revision with the proposal's exact text and note and `owner_acceptance` provenance. The response is the revision shape above. A replay with the same `revision_id` returns `200`. A changed version or head returns `409 revision_conflict`. A request that is not `proposed` returns `409 refinement_not_acceptable`.
+- Reject with an empty body. It is idempotent and leaves the accepted text unchanged.
+- Proposals stay hidden from item reads and from `GET .../revisions/{revision_id}`.
 
 ## Media transfer (SP3.2)
 

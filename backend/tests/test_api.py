@@ -300,7 +300,7 @@ class ApiTest(unittest.TestCase):
             self.assertCountEqual(db.execute("SELECT id FROM deleted_memories").fetchall(),
                                   [(item["id"],), (early_delete["id"],)])
             self.assertEqual(db.execute("SELECT id FROM memories").fetchall(), [(survivor["id"],)])
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
 
     def test_invalid_fields_and_oversized_requests(self) -> None:
         item = memory()
@@ -533,7 +533,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(owner, self.storage.owner_id())
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sessions").fetchone(), (0,))
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(db.execute(
                 "SELECT name FROM sqlite_schema WHERE name IN ('captures', 'deleted_captures', 'legacy_capture_replays')"
             ).fetchall(), [])

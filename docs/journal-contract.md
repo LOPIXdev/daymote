@@ -1,6 +1,6 @@
 # Daymote journal contract
 
-SP6.1 gives each ready memory two views over its canonical record. The memory API, SQLite schema v7 and attachment delivery contract remain the source of truth. [Memory contract](memory-contract.md) · [API](api.md) · [Media contract](media-contract.md)
+SP6.1 gives each ready memory two views over its canonical record. The memory API, SQLite schema v8 and attachment delivery contract remain the source of truth. [Memory contract](memory-contract.md) · [API](api.md) · [Media contract](media-contract.md)
 
 ## Day projection
 
@@ -34,6 +34,17 @@ Owner-scoped pending copies appear with their delivery state and original captur
 
 Web reads require the owner cookie and CSRF token. Browser writes also require the configured origin. The phone uses its scoped device token. Revision metadata and content are private and uncached. Session expiry or connection replacement clears private views and unsaved edits. The existing handoff documents the capture platforms and media transport. [Authentication](auth-contract.md) · [SP5 handoff](handoffs/SP5_HANDOFF.md)
 
-## SP6.2 integration
+## AI proposals (SP6.2)
 
-The web projection is in web/src/day.ts and the editor in web/src/RevisionEditor.tsx. The revision API adapter is in web/src/records.ts. Android uses MemoryRecord.displayText and currentNote through JournalView. The server resolves the accepted head in backend/memory_storage.py and serves it through backend/memory_api.py. Keep proposal content separate from the accepted head until explicit acceptance against its source version. Preserve the Original renderer, day query and private attachment paths when adding proposal behavior. Tests may seed the established proposal and acceptance states through the storage object using synthetic data. SP6.1 runtime consists of the existing manual write path.
+SP6.2 adds server-side refinement. [AI contract](ai-contract.md)
+
+- **Proposals.** A refinement stores its candidate as an immutable `ai_proposal` revision bound to the memory's accepted version and head. Proposals never appear in `current_revision`, day pages or revision reads. Both views stay as defined above until the owner accepts.
+- **Source.** The editor receives either the original text or transcript, or the text the Refined Journal currently shows. It never receives a rejected or unaccepted proposal. Media-only entries have no source and are not sent.
+- **Acceptance.** Acceptance uses the same expected-version transaction as a manual save and copies the proposal's exact text and note. A manual save, an acceptance or a deletion during the call discards the output. A proposal whose version or head has changed can no longer be accepted (`acceptable: false`, `409 revision_conflict`). Rejection keeps the accepted text. Deletion cascades requests and proposals.
+- **Failures.** Provider errors, timeouts, throttling, invalid, empty, oversized or risky output, and interruption leave the original and accepted text unchanged.
+
+## SP6.3 integration
+
+The web projection is in web/src/day.ts and the editor in web/src/RevisionEditor.tsx. The revision API adapter is in web/src/records.ts. Android uses MemoryRecord.displayText and currentNote through JournalView. The server resolves the accepted head in backend/memory_storage.py and serves it through backend/memory_api.py. Refinement routes are in backend/refinement_api.py, the lifecycle in backend/refinement_storage.py, the provider adapter in backend/ai_provider.py and the editor instruction in backend/ai_editor.py.
+
+SP6.3 adds the web review surface over those routes. It reads `GET /api/v1/ai/status` to show a truthful disabled state, with no call on load. It sends a client request UUID and keeps it until the stored state is final. After a lost reply it replays the same ID instead of starting a new billable call. It shows `failed` and `interrupted` outcomes without changing the journal. It accepts with a new revision UUID against the displayed version. An owner edit of a candidate is saved as a manual revision, not an acceptance. Native AI actions remain out of V1 scope. The phone and capture-only tokens are denied on AI routes.

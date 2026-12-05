@@ -12,6 +12,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message, Receive, Scope, Send
 
+from backend.ai_provider import build_refiner, configuration_from_environment
 from backend.auth import API_PREFIX, Settings, login, logout, require_origin, verify_device
 from backend.maintenance import database_lock_path, exclusive_file
 from backend.media_policy import MediaPolicy, check_private_path, media_root_from_environment
@@ -20,6 +21,8 @@ from backend.memory import DEFAULT_JOURNAL_ZONE
 from backend.media_api import router as media_router
 from backend.memory_api import require_empty_body, require_json, router as memories_router
 from backend.memory_storage import MemoryStore
+from backend.refinement_api import router as refinement_router
+from backend.refinement_storage import RefinementStore
 from backend.storage import Storage
 
 MAX_REQUEST_BYTES = 256 * 1024
@@ -40,6 +43,10 @@ async def lifespan(application: FastAPI):
     memories = MemoryStore(storage, os.environ.get("DAYMOTE_JOURNAL_ZONE", DEFAULT_JOURNAL_ZONE))
     media_policy = MediaPolicy.from_environment()
     media_root = media_root_from_environment(database)
+    ai = configuration_from_environment()
+    if ai.reason == "invalid_configuration":
+        logger.error("Daymote AI refinement is disabled: %s is invalid.", ai.problem)
+    refiner = build_refiner(ai)
     database.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_file(database_lock_path(database), create=True):
         storage.initialize()
@@ -56,6 +63,13 @@ async def lifespan(application: FastAPI):
             application.state.settings = settings
             application.state.storage = storage
             application.state.memories = memories
+            refinements = RefinementStore(storage, ai.settings.timeout_seconds if ai.settings else 0)
+            interrupted = refinements.interrupt_pending()
+            if interrupted:
+                logger.warning("Daymote marked %d unfinished AI refinements as interrupted.", interrupted)
+            application.state.refinements = refinements
+            application.state.refiner = refiner
+            application.state.ai_reason = ai.reason
             yield
 
 
@@ -132,4 +146,5 @@ def device_enrollment(request: Request) -> dict[str, str | None]:
 
 api.include_router(memories_router)
 api.include_router(media_router)
+api.include_router(refinement_router)
 app.include_router(api)

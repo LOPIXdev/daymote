@@ -166,3 +166,61 @@ def create_uploader_schema(db: sqlite3.Connection) -> None:
             FOREIGN KEY (owner_id, memory_id) REFERENCES memories(owner_id, id) ON DELETE CASCADE
         ) STRICT
         """)
+
+
+REFINEMENT_STATES = ("pending", "proposed", "unchanged", "failed", "rejected", "accepted", "interrupted")
+REFINEMENT_FAILURES = (
+    "source_changed", "provider_unavailable", "provider_throttled", "provider_timeout", "provider_rejected",
+    "invalid_output", "empty_output", "oversized_output", "risky_output", "internal_error",
+)
+
+
+def create_refinement_schema(db: sqlite3.Connection) -> None:
+    """Schema version 8 records AI refinement requests. Proposal text stays in immutable revision rows."""
+    states = ", ".join(f"'{state}'" for state in REFINEMENT_STATES)
+    failures = ", ".join(f"'{failure}'" for failure in REFINEMENT_FAILURES)
+    db.execute(f"""
+        CREATE TABLE refinement_requests (
+            owner_id TEXT NOT NULL,
+            id TEXT NOT NULL,
+            memory_id TEXT NOT NULL,
+            request_hash BLOB NOT NULL CHECK (length(request_hash) = 32),
+            source TEXT NOT NULL CHECK (source IN ('original', 'current')),
+            input_version INTEGER NOT NULL CHECK (input_version >= 0),
+            source_revision_id TEXT,
+            provider TEXT NOT NULL CHECK (length(provider) BETWEEN 1 AND 64),
+            model TEXT NOT NULL CHECK (length(model) BETWEEN 1 AND 64),
+            prompt_version TEXT NOT NULL CHECK (length(prompt_version) BETWEEN 1 AND 64),
+            state TEXT NOT NULL CHECK (state IN ({states})),
+            failure TEXT CHECK (failure IS NULL OR failure IN ({failures})),
+            proposal_id TEXT,
+            accepted_revision_id TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            decided_at TEXT,
+            latency_ms INTEGER CHECK (latency_ms IS NULL OR latency_ms >= 0),
+            input_tokens INTEGER CHECK (input_tokens IS NULL OR input_tokens >= 0),
+            output_tokens INTEGER CHECK (output_tokens IS NULL OR output_tokens >= 0),
+            PRIMARY KEY (owner_id, id),
+            FOREIGN KEY (owner_id, memory_id) REFERENCES memories(owner_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (owner_id, memory_id, proposal_id)
+                REFERENCES memory_revisions(owner_id, memory_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (owner_id, memory_id, accepted_revision_id)
+                REFERENCES memory_revisions(owner_id, memory_id, id) ON DELETE CASCADE,
+            CHECK ((state = 'failed') = (failure IS NOT NULL)),
+            CHECK ((state IN ('proposed', 'rejected', 'accepted')) = (proposal_id IS NOT NULL)),
+            CHECK ((state = 'accepted') = (accepted_revision_id IS NOT NULL)),
+            CHECK ((state IN ('rejected', 'accepted')) = (decided_at IS NOT NULL)),
+            CHECK ((state = 'pending') = (finished_at IS NULL)),
+            CHECK ((input_version = 0) = (source_revision_id IS NULL))
+        ) STRICT
+        """)
+    db.execute("CREATE INDEX refinement_requests_by_memory ON refinement_requests (owner_id, memory_id)")
+    # Single-owner V1 policy: at most one outbound provider call at a time.
+    db.execute("CREATE UNIQUE INDEX one_pending_refinement ON refinement_requests (owner_id) WHERE state = 'pending'")
+    db.execute("""
+        CREATE TRIGGER refinement_identity_immutable BEFORE UPDATE OF
+            owner_id, id, memory_id, request_hash, source, input_version, source_revision_id,
+            provider, model, prompt_version, started_at ON refinement_requests
+        BEGIN SELECT RAISE(ABORT, 'Refinement request identity is immutable'); END
+        """)
