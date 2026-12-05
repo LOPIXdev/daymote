@@ -1,14 +1,17 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiError, requiresLogin } from './api'
 import { currentNote, originalOf, validText, type MemoryRecord } from './memories'
 import { reviseMemory, type RevisionContent } from './records'
 
-type Draft = { base: MemoryRecord, text: string, note: string }
+type Draft = { base: MemoryRecord, text: string, note: string, fromProposal?: boolean }
+/** Owner-edited AI proposal text. Saving it is a manual revision with owner provenance, never an acceptance. */
+export type DraftSeed = { key: string, text: string, note: string }
 type Attempt = { id: string, version: number, content: RevisionContent }
 
-export function RevisionEditor({ record, visible, csrf, canSave, active, expire, refresh }: {
+export function RevisionEditor({ record, visible, csrf, canSave, active, expire, refresh, seed, onEditing, onSaved }: {
   record: MemoryRecord, visible: boolean, csrf: string, canSave: boolean,
   active: () => boolean, expire: () => void, refresh: () => void,
+  seed?: DraftSeed, onEditing?: (editing: boolean) => void, onSaved?: (fromProposal: boolean) => void,
 }) {
   const [draft, setDraft] = useState<Draft>()
   const [feedback, setFeedback] = useState('')
@@ -28,6 +31,16 @@ export function RevisionEditor({ record, visible, csrf, canSave, active, expire,
       trigger.current?.focus()
     }
   }, [editing, visible])
+  useEffect(() => { onEditing?.(editing) }, [editing, onEditing])
+  // Start a draft from a proposal only when no manual draft is open, so unsaved owner text is never replaced.
+  useEffect(() => {
+    if (!seed || draft) return
+    attempt.current = undefined
+    setError('')
+    setFeedback('')
+    setConflict(false)
+    setDraft({ base: record, text: seed.text, note: seed.note, fromProposal: true })
+  }, [seed?.key])
 
   function begin(restore = false) {
     attempt.current = undefined
@@ -67,6 +80,7 @@ export function RevisionEditor({ record, visible, csrf, canSave, active, expire,
       if (!active()) return
       close()
       setFeedback('Revision saved.')
+      onSaved?.(!!draft.fromProposal)
       refresh()
     } catch (cause) {
       if (!active()) return
@@ -93,6 +107,7 @@ export function RevisionEditor({ record, visible, csrf, canSave, active, expire,
     && (sourceText !== (record.current_revision.text ?? sourceText) || record.original_note !== record.current_revision.note)
   return <section className="revision-editor" aria-label="Revision editor">
     {draft ? <form onSubmit={save}>
+      {draft.fromProposal && <p className="ai-notice">You are editing the AI proposal. Saving creates your own manual revision. The original stays unchanged.</p>}
       <label htmlFor="revision-text">Revision text</label>
       <textarea id="revision-text" ref={editor} value={draft.text} readOnly={busy} onChange={event => setDraft({ ...draft, text: event.target.value })}/>
       <label htmlFor="revision-note">Revision note</label>

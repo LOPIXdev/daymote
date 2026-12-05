@@ -101,6 +101,10 @@ Today and Archive label the Original Timeline and keep the selected date visible
 
 Standalone install identity and shell-only caching continue to use the production manifest and versioned worker. With workers blocked, the online application still opens authenticated entry routes and offers an authorized original download. Streaming and offline reopening depend on an active service worker. [SP5 handoff](handoffs/SP5_HANDOFF.md)
 
+### Refined Journal AI review (SP6.3)
+
+The web Refined Journal adds an optional **Suggest edits with AI** entry action and a **Suggest edits for this day** panel over the owner-only refinement routes. A provider call follows only an explicit send. The client keeps one request UUID per entry until the outcome is known, replays it after an ambiguous reply and never applies a late result to another entry. Acceptance uses a new revision UUID against the displayed version. An edited proposal is saved through the manual revision path. Android shows accepted refined content through its existing reads and has no AI actions. Wear stays capture-only. [Journal contract](journal-contract.md#sp63-integration) · [AI contract](ai-contract.md#web-review-sp63)
+
 ## Legacy queue migration
 
 Clients built before SP2.4 queued the inherited payload `{id, raw_text, text?, captured_at, source, input_type}`. The conversion is defined once in [`docs/contracts/legacy-queue-conversion.json`](contracts/legacy-queue-conversion.json), which the backend, web and Kotlin tests all load.

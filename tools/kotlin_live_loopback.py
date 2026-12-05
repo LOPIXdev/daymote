@@ -8,6 +8,10 @@ The driver creates a temporary SQLite database, synthetic owner and device crede
 same owner-session API surface the web client uses. Gradle receives only an exchange directory path. Afterwards the
 driver checks, as the owner, that the Kotlin capture-only and phone writes appear in the owner's journal day.
 Everything is deleted on exit. It never reads a configured or predecessor database.
+
+The API runs from `backend.tests.ai_harness:app`: the production app with a scripted in-process provider
+transport, so the owner can request and accept one AI proposal over real HTTP without any external call. The
+Kotlin phone then reads that accepted revision through its existing queries (SP6.3).
 """
 
 import hashlib
@@ -34,6 +38,8 @@ PORT = int(os.environ.get("DAYMOTE_LIVE_PORT", "18475"))
 ORIGIN = "http://127.0.0.1:18471"
 DAY = "2026-11-29"
 WEB_TEXT = "  Web entry for Kotlin İ 🧪\r\n"
+AI_TEXT = "  kotlin reads the accepted proposal from the web owner\r\n"
+AI_ACCEPTED = "Kotlin reads the accepted proposal from the web owner."
 
 
 def call(base, method, path, headers=None, body=None):
@@ -90,7 +96,7 @@ def main(gradle_command: list[str]) -> int:
             "DAYMOTE_SECURE_COOKIE": "false", "DAYMOTE_WEB_ORIGIN": ORIGIN, "DAYMOTE_JOURNAL_ZONE": "Europe/Istanbul",
         }
         server = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(PORT), "--no-access-log"],
+            [sys.executable, "-m", "uvicorn", "backend.tests.ai_harness:app", "--host", "127.0.0.1", "--port", str(PORT), "--no-access-log"],
             cwd=ROOT, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         try:
@@ -104,6 +110,20 @@ def main(gradle_command: list[str]) -> int:
                     "captured_at": "2026-11-29T10:00:00.000Z", "original_text": WEB_TEXT}
             status, _, web_memory = call(base, "POST", "/api/v1/memories", owner, item)
             assert status == 201, status
+            # The owner session requests and accepts one proposal. Device tokens may not refine.
+            ai_item = {"id": str(uuid4()), "capture_method": "text", "source": "web",
+                       "captured_at": "2026-11-29T10:30:00.000Z", "original_text": AI_TEXT}
+            assert call(base, "POST", "/api/v1/memories", owner, ai_item)[0] == 201
+            refine_body = {"id": str(uuid4()), "expected_version": 0, "source": "current"}
+            refine_path = f"/api/v1/memories/{ai_item['id']}/refinements"
+            for token in (phone_token, capture_token):
+                denied = call(base, "POST", refine_path, {"Authorization": f"Bearer {token}"}, refine_body)[0]
+                assert denied == 403, denied
+            status, _, proposal = call(base, "POST", refine_path, owner, refine_body)
+            assert (status, proposal["state"], proposal["proposal"]["text"]) == (201, "proposed", AI_ACCEPTED), status
+            status, _, accepted = call(base, "POST", f"{refine_path}/{refine_body['id']}/accept", owner,
+                                       {"revision_id": str(uuid4()), "expected_version": 0})
+            assert (status, accepted["kind"], accepted["provenance"]) == (201, "accepted", "owner_acceptance"), status
             exchange = Path(directory) / "exchange"
             exchange.mkdir()
             original = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 800
@@ -114,7 +134,7 @@ def main(gradle_command: list[str]) -> int:
             shutil.copyfile(ROOT / "backend/tests/fixtures/sp34/tone.wav", exchange / "tone.wav")
             (exchange / "input.json").write_text(json.dumps({
                 "api": base + "/api/v1", "phone_token": phone_token, "capture_token": capture_token, "day": DAY,
-                "web_memory": web_memory, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
+                "web_memory": web_memory, "ai_memory": ai_item, "ai_accepted_text": AI_ACCEPTED, "capture_at": "2026-11-29T09:15:00.123456Z", "phone_at": "2026-11-29T09:20:00.654321Z",
             }), encoding="utf-8")
             result = subprocess.run(gradle_command, cwd=ROOT, env={**os.environ, "DAYMOTE_LIVE_EXCHANGE": str(exchange)})
             if result.returncode:
@@ -163,6 +183,14 @@ def main(gradle_command: list[str]) -> int:
                 path = f"/api/v1/memories/{memory_id}/assets/{asset_id}/content"
                 with urllib.request.urlopen(urllib.request.Request(base + path, headers=owner), timeout=15) as response:
                     assert response.read() == (exchange / original_name).read_bytes()
+            if not (exchange / "ai-output.json").is_file():
+                print("FAIL Kotlin accepted AI revision read did not run.")
+                return 1
+            ai_row = rows[ai_item["id"]]
+            assert (ai_row["original_text"], ai_row["version"], ai_row["current_revision"]["text"]) == (
+                AI_TEXT, 1, AI_ACCEPTED)
+            print("PASS Kotlin phone read a web-accepted AI revision and the unchanged original through existing "
+                  "queries; phone and capture-only tokens were denied refinement and capture-only was denied the read.")
             print("PASS phone photo and AAC/MP4 originals with owner byte equality.")
             deleted = json.loads((exchange / "phone-delete-output.json").read_text(encoding="utf-8"))["memory_id"]
             assert call(base, "GET", f"/api/v1/memories/{deleted}", owner)[0] == 404

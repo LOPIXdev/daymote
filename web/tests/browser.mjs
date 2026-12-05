@@ -15,6 +15,7 @@ import { mediaHarness, verifyMedia } from './media-browser.mjs'
 import { verifyCapture } from './capture-browser.mjs'
 import { verifyDesktop } from './desktop-browser.mjs'
 import { verifyJournal } from './journal-browser.mjs'
+import { verifyRefinement } from './refine-browser.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const fixture = JSON.parse(await readFile(join(root, 'docs/contracts/legacy-queue-conversion.json'), 'utf8'))
@@ -39,8 +40,9 @@ async function issueDevice(role) {
   return JSON.parse(stdout).token
 }
 
-async function startBackend(owner, db = primaryDb) {
-  const proc = spawn(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', apiPort, '--no-access-log'], {
+// Every suite runs against the production module. Only the SP6.3 AI phase uses the test-only provider harness.
+async function startBackend(owner, db = primaryDb, module = 'backend.main:app') {
+  const proc = spawn(python, ['-m', 'uvicorn', module, '--host', '127.0.0.1', '--port', apiPort, '--no-access-log'], {
     cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     // The retired bridge flag is set on purpose: it must have no effect.
     env: { ...process.env, DAYMOTE_WEB_ORIGIN: origin, DAYMOTE_SECURE_COOKIE: 'false', DAYMOTE_OWNER_SECRET: owner,
@@ -711,6 +713,9 @@ try {
   await verifyDesktop(context, origin, rotated, root, phoneHeaders)
   await verifyJournal(context, origin, rotated, phoneHeaders)
   await verifyMedia(context, origin, rotated)
+  await service()
+  await startBackend(rotated, primaryDb, 'backend.tests.ai_harness:app')
+  await verifyRefinement(context, origin, rotated, phoneHeaders, wearHeaders, `http://127.0.0.1:${apiPort}/test-harness/ai`, root)
 } catch (error) {
   testFailure = error
   throw error

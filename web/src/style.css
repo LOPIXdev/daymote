@@ -188,3 +188,32 @@ summary { width: fit-content; padding-block: 11px; color: var(--muted); min-heig
 .revision-editor { margin-block: 12px; }
 .revision-editor label { display: block; margin-top: 12px; font-weight: 600; }
 .revision-editor textarea { display: block; width: 100%; min-height: 92px; resize: vertical; }
+/* SP6.3 AI review. Functional layout only; final brand work is out of scope. */
+.day-actions { flex-wrap: wrap; gap: 8px; align-items: start; }
+.refine-day { flex: 1 1 100%; display: flex; flex-direction: column; align-items: end; gap: 8px; }
+.refine-panel { align-self: stretch; padding: 16px; font-size: .9375rem; }
+.refine-panel h3 { margin-top: 0; }
+.refine-panel fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
+.refine-list { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 8px; }
+.refine-list li { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); }
+.refine-list label { display: flex; gap: 10px; align-items: start; overflow-wrap: anywhere; min-width: 0; }
+.refine-list input { width: 20px; height: 20px; flex: none; margin-top: 3px; }
+.refine-list .row-status { grid-column: 1; font-size: .8125rem; color: var(--muted); }
+.refine-list button { grid-column: 2; grid-row: 1 / span 2; }
+.refine-entry { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; margin-block: 8px; font-size: .875rem; }
+.ai-notice { font-size: .875rem; padding: 8px 12px; background: var(--sage); border-radius: var(--control); color: var(--ink); }
+.review-dialog { width: min(980px, calc(100% - 32px - env(safe-area-inset-left) - env(safe-area-inset-right))); overscroll-behavior: contain; }
+.review-body:focus { outline: none; }
+.review-body:focus-visible { outline: 3px solid var(--focus); }
+.review-body .source-preview { max-height: 40vh; overflow: auto; }
+.review-dialog progress { width: 100%; }
+.compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.compare section { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--control); }
+.compare h3 { margin: 0; font-size: .875rem; font-family: var(--sans); color: var(--muted); }
+.compare .original { max-height: 45vh; overflow: auto; }
+@media (max-width: 720px) {
+  .compare { grid-template-columns: 1fr; }
+  .compare .original { max-height: 30vh; }
+  .refine-list li { grid-template-columns: 1fr; }
+  .refine-list button { grid-column: 1; grid-row: auto; justify-self: start; }
+}

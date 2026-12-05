@@ -171,6 +171,33 @@ class LiveLoopbackTest {
         )).toString())
     }
 
+    @Test
+    fun `phone displays a web-accepted AI revision and the original while capture-only cannot read it`() {
+        val exchange = System.getenv("DAYMOTE_LIVE_EXCHANGE")
+        assumeTrue("Live loopback is driven by tools/kotlin_live_loopback.py", exchange != null)
+        val input = Json.parseToJsonElement(File(exchange!!, "input.json").readText()).jsonObject
+        fun text(key: String) = input.getValue(key).jsonPrimitive.content
+        val phone = CaptureApi(CaptureApiConfig(text("api"), text("phone_token"), allowDebugHttp = true))
+        val capture = CaptureApi(CaptureApiConfig(text("api"), text("capture_token"), allowDebugHttp = true))
+        val ai = input.getValue("ai_memory").jsonObject
+        val id = UUID.fromString(ai.getValue("id").jsonPrimitive.content)
+        val original = ai.getValue("original_text").jsonPrimitive.content
+
+        // Native AI actions are out of scope. The phone shows the accepted head and keeps the original separate.
+        val record = phone.get(id)
+        val revision = record.currentRevision!!
+        assertEquals("accepted" to "owner_acceptance", revision.kind to revision.provenance)
+        assertEquals(1L to 1L, record.version to revision.resultVersion)
+        assertEquals(text("ai_accepted_text"), record.displayText)
+        assertEquals(original, record.originalText)
+        assertEquals(original, record.original)
+        assertNull(record.currentNote)
+        assertTrue(phone.readJournalDay(LocalDate.parse(text("day"))).items.any { it == record })
+        val denied = assertThrows(CaptureApiException::class.java) { capture.get(id) }
+        assertEquals(403 to "insufficient_scope", denied.status to denied.detail)
+        File(exchange, "ai-output.json").writeText(JsonObject(mapOf("memory_id" to JsonPrimitive(id.toString()))).toString())
+    }
+
     /** Server UTC stamps always carry six fractional digits. */
     private fun stamp(value: String): String {
         val instant = Instant.parse(value)

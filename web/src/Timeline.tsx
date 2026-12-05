@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { errorMessage } from './api'
 import { ConfirmDialog } from './ConfirmDialog'
 import { assetLabels, dayLabel, journalDay, localTime, methods, originalOf, sources } from './memories'
@@ -8,7 +8,9 @@ import { mediaStatusLabel } from './MediaDelivery'
 import { PrivateMedia } from './PrivateMedia'
 import type { PlaybackAccess } from './usePlaybackAccess'
 import { entryLink, type JournalView } from './navigation'
-import { RevisionEditor } from './RevisionEditor'
+import { RefineEntry } from './Refine'
+import { RevisionEditor, type DraftSeed } from './RevisionEditor'
+import type { Refinements } from './useRefinements'
 import type { Quarantined, Queued } from './queue'
 
 export function CopyText({ text, label = 'Copy' }: { text: string, label?: string }) {
@@ -40,7 +42,8 @@ function EntryContent({ item, access, detail = false, view = 'original' }: {
 }) {
   const { text, note, revision } = journalContent(item, view)
   return <>
-    {revision && <p className="revision-label">{revision.kind === 'accepted' ? 'Accepted revision' : revision.provenance === 'legacy_capture_import'
+    {revision && <p className="revision-label">{revision.kind === 'accepted' ? revision.provenance === 'owner_acceptance'
+      ? 'Accepted AI proposal' : 'Accepted revision' : revision.provenance === 'legacy_capture_import'
       ? 'Imported manual revision' : 'Manual revision'} · Version {revision.result_version}</p>}
     {text && <p className="original">{text}</p>}
     {note && <div className="original-note"><strong>Note</strong><p className="original">{note}</p></div>}
@@ -61,11 +64,16 @@ export function JournalCards({ items, zone, access, view }: { items: TimelineIte
   </div>
 }
 
-export function EntryDetail({ item, zone, access, view, canDelete, refresh, remove, onError }: {
+export function EntryDetail({ item, zone, access, view, canDelete, refresh, remove, onError, refinements }: {
   item: TimelineItem, zone: string, access: PlaybackAccess, view: JournalView, canDelete: boolean, refresh: () => void,
-  remove: (id: string) => Promise<void>, onError: (cause: unknown) => void
+  remove: (id: string) => Promise<void>, onError: (cause: unknown) => void, refinements: Refinements,
 }) {
   const [confirm, setConfirm] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [seed, setSeed] = useState<DraftSeed>()
+  const { dismiss } = refinements
+  const id = itemId(item)
+  const saved = useCallback((fromProposal: boolean) => { if (fromProposal) dismiss(id) }, [dismiss, id])
   const [busy, setBusy] = useState(false)
   const [dialogError, setDialogError] = useState('')
   const deleting = useRef(false)
@@ -92,7 +100,9 @@ export function EntryDetail({ item, zone, access, view, canDelete, refresh, remo
     <h2>{view === 'refined' && revision ? 'Refined' : 'Original'}</h2>
     <EntryContent item={item} access={access} detail view={view}/>
     {item.kind === 'synced' && <RevisionEditor record={item.record} visible={view === 'refined'} csrf={access.csrf} canSave={canDelete}
-      active={access.active} expire={access.expire} refresh={refresh}/>}
+      active={access.active} expire={access.expire} refresh={refresh} seed={seed} onEditing={setEditing} onSaved={saved}/>}
+    {item.kind === 'synced' && view === 'refined' && <RefineEntry record={item.record} refinements={refinements} online={canDelete}
+      editing={editing} onEdit={proposal => setSeed({ key: crypto.randomUUID(), text: proposal.text ?? '', note: proposal.note ?? '' })}/>}
     <div className="entry-actions">
       {text && <CopyText text={text} label={revision ? 'Copy refined text' : 'Copy original'}/>}
       {item.kind !== 'synced' ? <a className="control" href="#settings">Manage delivery</a> : <>

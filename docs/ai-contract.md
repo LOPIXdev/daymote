@@ -138,8 +138,17 @@ A pending row is committed before the call. A second transaction then records th
   - A stale version returns `409 revision_conflict`.
   - Any state other than `proposed` returns `409 refinement_not_acceptable`.
 - `POST .../reject`, with an empty body, moves `proposed` to `rejected` and is idempotent. The accepted text is unchanged.
-- Editing a proposal before saving is an owner-authored manual revision. SP6.3 decides how the UI offers it.
+- Editing a proposal before saving is an owner-authored manual revision with `owner_manual` provenance. The SP6.3 web UI offers it as **Edit proposal**, which seeds the manual editor and never posts to `accept`.
 - Provider success never changes the journal.
+
+## Web review (SP6.3)
+
+The web review UI is described in the [journal contract](journal-contract.md#sp63-integration). Its privacy rules:
+
+- **Disclosure.** Before the first send, the dialog and day panel state that only the selected text goes to the configured provider (shown as provider and model from `/ai/status`), that notes, photos, videos and audio are not sent or analyzed, and that nothing changes without acceptance.
+- **Explicit action.** Every provider call follows an explicit **Send**, **Try again**, **Check again**, **Request a new proposal** or day-batch **Send N selected** click. Load, capture, date navigation, refresh and sync make no AI request.
+- **Replay and duplicates.** The client keeps one request UUID until its outcome is known. Repeated clicks send once.
+- **Day batch.** A day batch sends at most 8 explicitly selected entries, one request at a time, each as its own proposal. It never sends the day as one narrative.
 
 ## Storage and provenance
 
@@ -166,6 +175,12 @@ SP6.2 automated evidence:
 - the real adapter against a local loopback HTTP server, covering serialization, parsing, status mapping, redirects, timeouts, dropped connections, unreachable endpoints, oversized and malformed envelopes, and key redaction;
 - API lifecycle tests on real temporary SQLite with an injected fake refiner.
 
+SP6.3 adds:
+
+- web unit tests for the adapter's validation, eligibility, replay and acceptance reconciliation;
+- a headless Chromium browser phase against `backend.tests.ai_harness:app`. This test-only ASGI entry wraps the production app and replaces only the HTTP transport of the real `ChatCompletionsProvider` with a scripted in-process responder. Production `build_refiner` and `backend.main` never import it.
+- the Kotlin live loopback, which uses the same harness to accept a proposal over real HTTP before the Kotlin phone reads it.
+
 None of this proves live provider behavior, provider-side JSON-mode compliance, or linguistic fidelity in Turkish, English or mixed text. **No outbound provider call was made.** No authorized non-production credential is configured.
 
 ## Gates before real use
@@ -173,6 +188,6 @@ None of this proves live provider behavior, provider-side JSON-mode compliance, 
 Open each gate in order. They are tracked in the [deferred QA register](DEFERRED_QA_REGISTER.md) as DQA-013 and DQA-014.
 
 1. **Provider decision and data-policy review (DQA-014).** The owner approves the provider and model. Review the provider's current terms for API data retention, training use, human review, data residency, subprocessors and deletion. An API key alone does not establish privacy. Record the outcome.
-2. **Consent.** Before any real personal content is sent, the owner explicitly enables the provider for their own journal. The SP6.3 UI must state that the selected text goes to the configured provider when requested. Nothing may be sent on page load, capture, navigation or sync.
+2. **Consent.** Before any real personal content is sent, the owner explicitly enables the provider for their own journal by configuring it on the server. The SP6.3 UI states that the selected text goes to the configured provider only when requested, and nothing is sent on page load, capture, navigation or sync. Automated tests confirm this. The owner's review of the wording on the final build remains part of DQA-014.
 3. **Live synthetic smoke (DQA-013).** With an authorized non-production key and spending approval, send a few synthetic entries only. Cover Turkish, English, mixed language, numbers, negation, uncertainty and instruction-like text. Confirm JSON-mode compliance, error mapping and timing.
 4. **Linguistic fidelity review (DQA-013).** The owner reviews the synthetic outputs for meaning preservation. They decide whether `daymote-editor-v1` and the risk checks are acceptable or need a new prompt version.

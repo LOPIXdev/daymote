@@ -7,12 +7,14 @@ import { MediaDelivery, mediaStatusLabel } from './MediaDelivery'
 import { dayLabel, journalDay, matchesOriginal, shiftDay, type MemoryRecord } from './memories'
 import { archiveLink, calendarDay, journalLink, type Route } from './navigation'
 import { deleteMemory } from './records'
+import { RefineDay } from './Refine'
 import { readSession, type Session } from './session'
 import { CopyText, EntryDetail, JournalCards, LocalEntry, QuarantineEntry } from './Timeline'
 import { useJournal } from './useJournal'
 import { useMediaDelivery } from './useMediaDelivery'
 import { usePlaybackAccess } from './usePlaybackAccess'
 import { useQueue } from './useQueue'
+import { useRefinements } from './useRefinements'
 
 type Props = { route: Route, session: Session, online: boolean, expire: () => void, signOut: () => void, shellMessage: string }
 const titles = { today: 'Today', archive: 'Archive', capture: 'Quick capture', entry: 'Entry detail', settings: 'Settings' }
@@ -38,6 +40,8 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   }, [journal.acknowledge])
   const { pending, quarantined, ready, syncing, retry, accept, discard, forget } = useQueue(session, acknowledge, fail)
   const refresh = journal.refresh
+  // Provider calls happen only after an explicit owner action in Refined Journal, never on load, capture or sync.
+  const refinements = useRefinements(session.csrf, active, expire, refresh)
   const media = useMediaDelivery(session, fail, refresh)
 
   const entryId = route.kind === 'entry' ? route.id : undefined
@@ -136,7 +140,11 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
         <h3>Nothing captured on this day</h3>
       </div>}
       {items.length > 0 && <>
-        {dayText && <div className="day-actions"><CopyText text={dayText} label="Copy day"/></div>}
+        <div className="day-actions">
+          {view === 'refined' && records && <RefineDay key={day} records={items.flatMap(item => item.kind === 'synced' ? [item.record] : [])}
+            zone={zone} refinements={refinements} online={online && status === 'ready'} active={active}/>}
+          {dayText && <CopyText text={dayText} label="Copy day"/>}
+        </div>
         <JournalCards items={items} zone={zone} access={playback} view={view}/>
       </>}
     </section>}
@@ -152,7 +160,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       {online && entryMissing && <p role="status">This entry is no longer in your journal.</p>}
       {entryError && <p role="alert">{entryError}</p>}
       {detail && <EntryDetail key={route.id} item={detail} zone={zone} access={playback} view={view} refresh={refresh}
-        canDelete={online && status === 'ready'} remove={remove} onError={cause => {
+        canDelete={online && status === 'ready'} remove={remove} refinements={refinements} onError={cause => {
         if (!active()) return
         if (requiresLogin(cause)) expire()
         else { setEntryError(errorMessage(cause)); refresh() }
