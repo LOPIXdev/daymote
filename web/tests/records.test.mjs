@@ -134,14 +134,19 @@ test('notes are preserved exactly and a mismatched note cannot acknowledge a que
 
 test('hash routes validate journal calendar days and UUIDs', () => {
   assert.deepEqual(readRoute('#today'), { kind: 'today' })
+  assert.deepEqual(readRoute(''), { kind: 'cover' })
+  assert.deepEqual(readRoute('#about'), { kind: 'about' })
+  assert.deepEqual(readRoute('#how-to'), { kind: 'howto' })
+  assert.deepEqual(readRoute('#sample'), { kind: 'sample' })
   assert.deepEqual(readRoute('#capture'), { kind: 'capture' })
+  assert.deepEqual(readRoute('#capture/video'), { kind: 'capture', tool: 'video' })
   assert.deepEqual(readRoute('#settings'), { kind: 'settings' })
   assert.deepEqual(readRoute(archiveLink('2028-02-29')), { kind: 'archive', day: '2028-02-29' })
   assert.deepEqual(readRoute(entryLink(original.id)), { kind: 'entry', id: original.id })
   assert.deepEqual(readRoute(archiveLink('2028-02-29', 'refined')), { kind: 'archive', day: '2028-02-29', view: 'refined' })
   assert.deepEqual(readRoute(entryLink(original.id, 'refined')), { kind: 'entry', id: original.id, view: 'refined' })
-  for (const hash of ['#entry/no-id', '#archive/2026-02-29', '#archive/0000-01-01', '#archive/2026-04-31', '#capture/other']) {
-    assert.deepEqual(readRoute(hash), { kind: 'today' })
+  for (const hash of ['#entry/no-id', '#archive/2026-02-29', '#archive/0000-01-01', '#archive/2026-04-31', '#capture/other', '#about/extra', '#unknown']) {
+    assert.deepEqual(readRoute(hash), { kind: 'cover' })
   }
   assert.equal(calendarDay('2026-13-01'), false)
 })

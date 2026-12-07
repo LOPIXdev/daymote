@@ -5,11 +5,13 @@ import { assetLabels, type AssetMetadata } from './memories'
 import { OriginalPlayer } from './OriginalPlayer'
 import { originalPath, readOriginal } from './privateOriginal'
 import { readMemory } from './records'
+import { Cassette, FilmFrame, Polaroid } from './diary/Frames'
 import type { PlaybackAccess } from './usePlaybackAccess'
 
 type Props = { memoryId: string, asset: AssetMetadata, access: PlaybackAccess }
+export type Skin = { caption?: string, stamp?: string }
 
-function Photo({ memoryId, asset, access }: Props) {
+function Photo({ memoryId, asset, access, skinned }: Props & { skinned: boolean }) {
   const region = useRef<HTMLDivElement>(null)
   const [near, setNear] = useState(false)
   const observable = typeof IntersectionObserver !== 'undefined'
@@ -23,11 +25,11 @@ function Photo({ memoryId, asset, access }: Props) {
 
   return <div className="journal-photo" ref={region}>
     {!near && !observable && <button className="outlined" onClick={() => setNear(true)}>Load photo</button>}
-    {near && <PhotoOriginal memoryId={memoryId} asset={asset} access={access}/>}
+    {near && <PhotoOriginal memoryId={memoryId} asset={asset} access={access} skinned={skinned}/>}
   </div>
 }
 
-function PhotoOriginal({ memoryId, asset, access }: Props) {
+function PhotoOriginal({ memoryId, asset, access, skinned }: Props & { skinned: boolean }) {
   const { csrf, active, expire } = access
   const [retry, setRetry] = useState(0)
   const [url, setUrl] = useState('')
@@ -52,11 +54,25 @@ function PhotoOriginal({ memoryId, asset, access }: Props) {
 
   if (failed) return <><p role="status">Photo unavailable. It may have been removed or this browser may be unable to display it.</p>
     <button className="outlined" onClick={() => setRetry(value => value + 1)}>Retry photo</button></>
-  return url ? <img src={url} alt={`Original photo ${asset.display_filename}`} decoding="async" onError={() => setFailed(true)}/>
-    : <p role="status">Loading photo…</p>
+  const [zoom, setZoom] = useState(false)
+  const viewer = useRef<HTMLDialogElement>(null)
+  useEffect(() => { if (zoom) viewer.current?.showModal() }, [zoom])
+  if (!url) return <p role="status">Loading photo…</p>
+  const alt = `Original photo ${asset.display_filename}`
+  if (!skinned) return <img src={url} alt={alt} decoding="async" onError={() => setFailed(true)}/>
+  return <>
+    <button type="button" className="print-hit" onClick={() => setZoom(true)} aria-label={`Expand ${alt}`}>
+      <img src={url} alt={alt} decoding="async" onError={() => setFailed(true)}/>
+    </button>
+    {zoom && <dialog ref={viewer} className="lightbox" aria-label="Photo viewer" onClose={() => setZoom(false)}
+      onClick={event => { if (event.target === event.currentTarget) viewer.current?.close() }}>
+      <img src={url} alt={alt}/>
+      <button type="button" className="lightbox-close" onClick={() => viewer.current?.close()}>Close photo</button>
+    </dialog>}
+  </>
 }
 
-function Stream({ memoryId, asset, access, detail }: Props & { detail: boolean }) {
+function Stream({ memoryId, asset, access, detail, onPlaying }: Props & { detail: boolean, onPlaying?: (playing: boolean) => void }) {
   const [open, setOpen] = useState(false)
   const [granted, setGranted] = useState(false)
   const [playingState, setPlayingState] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -95,9 +111,9 @@ function Stream({ memoryId, asset, access, detail }: Props & { detail: boolean }
   </>
   return <div className="journal-player">
     {granted && <OriginalPlayer kind={asset.kind === 'video' ? 'video' : 'audio'} src={path} label={`${label} original`}
-      onReady={() => setPlayingState('ready')} onError={() => setPlayingState('error')}/>}
+      onReady={() => setPlayingState('ready')} onError={() => setPlayingState('error')} onPlayingChange={onPlaying}/>}
     {playingState === 'loading' && <p role="status">Loading {label.toLowerCase()}…</p>}
-    <button onClick={() => { setOpen(false); setPlayingState('loading') }}>Close {label.toLowerCase()} player</button>
+    <button onClick={() => { setOpen(false); setPlayingState('loading'); onPlaying?.(false) }}>Close {label.toLowerCase()} player</button>
   </div>
 }
 
@@ -147,13 +163,24 @@ function Download({ memoryId, asset, access }: Props) {
   </div>
 }
 
-export function PrivateMedia({ memoryId, asset, access, detail }: Props & { detail: boolean }) {
-  return <li className="journal-asset">
-    <div className="asset-meta"><strong>{assetLabels[asset.kind]}</strong><span>{asset.mime_type}</span>
+function SkinnedAudio({ memoryId, asset, access, detail, skin, stamp }: Props & { detail: boolean, skin: Skin, stamp: string }) {
+  const [playing, setPlaying] = useState(false)
+  return <Cassette seed={asset.id} label={skin.caption ?? 'Voice memory'} sub={stamp} playing={playing}>
+    <Stream memoryId={memoryId} asset={asset} access={access} detail={detail} onPlaying={setPlaying}/>
+  </Cassette>
+}
+
+export function PrivateMedia({ memoryId, asset, access, detail, skin, stamp = '' }: Props & { detail: boolean, skin?: Skin, stamp?: string }) {
+  const body = !skin ? (asset.kind === 'image' ? <Photo memoryId={memoryId} asset={asset} access={access} skinned={false}/>
+    : <Stream memoryId={memoryId} asset={asset} access={access} detail={detail}/>)
+    : asset.kind === 'image' ? <Polaroid seed={asset.id} caption={skin.caption}><Photo memoryId={memoryId} asset={asset} access={access} skinned/></Polaroid>
+      : asset.kind === 'audio' ? <SkinnedAudio memoryId={memoryId} asset={asset} access={access} detail={detail} skin={skin} stamp={stamp}/>
+        : <FilmFrame seed={asset.id} label={skin.caption ?? 'Video memory'}><Stream memoryId={memoryId} asset={asset} access={access} detail={detail}/></FilmFrame>
+  return <li className="journal-asset" data-kind={asset.kind} data-skinned={skin ? '' : undefined}>
+    {(!skin || detail) && <div className="asset-meta"><strong>{assetLabels[asset.kind]}</strong><span>{asset.mime_type}</span>
       {detail && <><span>{asset.display_filename}</span><span>{asset.size_bytes.toLocaleString('en-GB')} bytes</span></>}
-    </div>
-    {asset.kind === 'image' ? <Photo memoryId={memoryId} asset={asset} access={access}/>
-      : <Stream memoryId={memoryId} asset={asset} access={access} detail={detail}/>}
+    </div>}
+    {body}
     {detail && <Download memoryId={memoryId} asset={asset} access={access}/>}
   </li>
 }

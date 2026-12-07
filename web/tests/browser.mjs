@@ -362,7 +362,7 @@ try {
     return (await cache.keys()).map(r => new URL(r.url).pathname)
   })
   assert.ok(shellPaths.includes('/index.html') && shellPaths.some(path => path.endsWith('.js')))
-  assert.ok(shellPaths.every(path => /^\/(assets\/[^/]+\.(js|css)|index\.html|manifest\.webmanifest|[\w-]+\.png)$/.test(path)))
+  assert.ok(shellPaths.every(path => /^\/(assets\/[^/]+\.(js|css|webp|woff2)|index\.html|manifest\.webmanifest|[\w-]+\.png)$/.test(path)))
 
   const attempts = []
   let permitRetry = false

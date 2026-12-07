@@ -11,7 +11,8 @@
     "preview": "vite preview --host 127.0.0.1 --port 18472 --strictPort",
     "test:browser": "node tests/browser.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "build": "tsc --noEmit && vite build && node scripts/build-worker.mjs"
+    "build": "tsc --noEmit && vite build && node scripts/build-worker.mjs",
+    "test:diary": "node tests/diary-browser.mjs"
   },
   "dependencies": {
     "react": "19.3.1",

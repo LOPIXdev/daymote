@@ -96,6 +96,36 @@ export async function listDay(csrf: string, day: string, signal?: AbortSignal): 
   throw new Error('This day has more entries than the journal can show.')
 }
 
+const MAX_RANGE_PAGES = 12
+
+/**
+ * Read one inclusive range of at most 31 calendar days through the existing `from_day`/`to_day` query.
+ * The archive uses it for one month at a time. Reading stops after a bounded number of pages and says so.
+ */
+export async function listRange(csrf: string, from: string, to: string, signal?: AbortSignal):
+  Promise<{ zone: string, items: MemoryRecord[], truncated: boolean }> {
+  const items: MemoryRecord[] = []
+  let cursor: string | null = null
+  let zone: string | null = null
+  for (let page = 0; page < MAX_RANGE_PAGES; page++) {
+    const query = new URLSearchParams({ from_day: from, to_day: to, limit: '100' })
+    if (cursor) query.set('cursor', cursor)
+    const data = await (await request('/memories?' + query, 'GET', csrf, undefined, signal)).json()
+    if (!data || typeof data.journal_zone !== 'string' || data.from_day !== from || data.to_day !== to
+      || !Array.isArray(data.items) || data.items.length > 100
+      || !(data.next_cursor === null || (typeof data.next_cursor === 'string' && data.next_cursor.length > 0))) {
+      throw new Error('Invalid journal response')
+    }
+    journalDay(new Date(), data.journal_zone)
+    if (zone !== null && data.journal_zone !== zone) throw new Error('Invalid journal response')
+    zone = data.journal_zone as string
+    items.push(...data.items.map(memoryRecord))
+    cursor = data.next_cursor
+    if (!cursor) return { zone, items, truncated: false }
+  }
+  return { zone: zone!, items, truncated: true }
+}
+
 export async function readMemory(csrf: string, memoryId: string, signal: AbortSignal) {
   const response = await request(`/memories/${memoryId}`, 'GET', csrf, undefined, signal)
   const record = memoryRecord(await response.json())

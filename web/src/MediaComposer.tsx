@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './Icon'
+import { CassetteArt } from './diary/Frames'
 import { droppedMediaKind, inspectMedia, LocalMediaError, pickerFormats, safeFilename, type MediaKind } from './mediaFormats'
 import type { MediaDraft, MediaInput } from './mediaProtocol'
 import type { MediaTransfer } from './mediaTransfer'
@@ -28,7 +29,11 @@ function Preview({ input }: { input: MediaInput }) {
     label={input.kind === 'video' ? 'Video preview' : 'Audio preview'} onError={fail}/>
 }
 
-export function MediaComposer({ visible, active, transfer }: { visible: boolean, active: () => boolean, transfer: MediaTransfer }) {
+export type MediaTool = 'record' | 'photo' | 'video'
+
+export function MediaComposer({ visible, active, transfer, tool, onSaved, onDirty }: {
+  visible: boolean, active: () => boolean, transfer: MediaTransfer, tool: MediaTool, onSaved?: () => void, onDirty?: (dirty: boolean) => void,
+}) {
   const [selection, setSelection] = useState<Selection>()
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
@@ -97,6 +102,7 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
       setSelection(undefined)
       setNote('')
       setFeedback('Media saved on this device for delivery.')
+      onSaved?.()
     } catch (cause) {
       if (!alive.current || !active()) return
       setError(cause instanceof LocalMediaError ? `${cause.message} Your attachment is still here.`
@@ -107,11 +113,16 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
     }
   }
 
+  const recording = recorder.state !== 'idle'
+  const dirty = !!selection || recording || note !== ''
+  useEffect(() => { onDirty?.(dirty) }, [dirty, onDirty])
   if (!visible) return null
-  return <form className="panel composer media-composer" onSubmit={send}>
-    {!canStage && <p role="alert">Media saving needs HTTPS or localhost and a browser that supports local media storage. You can still use Text or Dictation.</p>}
-    {!selection && recorder.state === 'idle' && <>
-      {canStage && <div className="capture-target" tabIndex={0} role="group" aria-label="Paste or drop an attachment" aria-describedby="capture-target-hint"
+  const clock = `${Math.floor(recorder.elapsed / 60)}:${String(recorder.elapsed % 60).padStart(2, '0')}`
+  const kind = selection?.input.kind
+  return <form className="composer media-composer" data-tool={tool} data-has={selection ? kind : recording ? 'recording' : 'empty'} onSubmit={send}>
+    {!canStage && <p role="alert">Media saving needs HTTPS or localhost and a browser that supports local media storage. You can still use Write or Dictate.</p>}
+    {!selection && !recording && <>
+      {canStage && <div className={'capture-target ' + tool} tabIndex={0} role="group" aria-label="Paste or drop an attachment" aria-describedby="capture-target-hint"
         aria-busy={busy} ref={target} onPaste={event => {
           // A pointer click leaves the browser's caret in this area's text, so a real paste
           // targets a child element rather than the focused area. Accept the area and its
@@ -145,29 +156,34 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
           }
           if (data.files.length !== 1) { rejectInput('Drop one photo, audio or video file at a time.'); return }
           const file = data.files[0]
-          const kind = droppedMediaKind(file)
-          if (!kind) { rejectInput('Use a supported photo, audio or video. If the file type is unclear, use its file picker.'); return }
-          void select(kind, file, file.name, beginDraft(), 'drop')
+          const dropped = droppedMediaKind(file)
+          if (!dropped) { rejectInput('Use a supported photo, audio or video. If the file type is unclear, use its file picker.'); return }
+          void select(dropped, file, file.name, beginDraft(), 'drop')
         }}>
-        <strong>Paste an image or drop a file</strong>
-        <p id="capture-target-hint">Focus here to paste one image. Drop one photo, audio or video, or choose a file below.</p>
+        <strong>{tool === 'record' ? 'Press record and talk' : tool === 'photo' ? 'Drop a photo, or paste a screenshot' : 'Drop a clip onto the film'}</strong>
+        <p id="capture-target-hint">{tool === 'record' ? 'Or drop an audio file here. You can also paste or drop a photo or video.' : 'Focus here to paste one image. Drop one photo, audio or video, or choose a file below.'}</p>
+        {tool === 'record' && <div className="tape-deck" aria-hidden="true"><CassetteArt playing={false}/></div>}
       </div>}
       <div className="capture-tools" role="group" aria-label="Choose an attachment">
-        {picker('image', 'Choose photo')}{picker('video', 'Choose video')}{picker('audio', 'Choose audio')}
-        {picker('image', 'Take photo', true)}{picker('video', 'Capture video', true)}
-        {recorderAvailable && <button type="button" className="outlined" disabled={busy} onClick={() => {
+        {tool === 'record' && recorderAvailable && <button type="button" className="rec-button" disabled={busy} onClick={() => {
           setError(''); setFeedback(''); void recorder.start()
-        }}>Record audio</button>}
+        }}><i aria-hidden="true"/>Record audio</button>}
+        {tool === 'record' && picker('audio', 'Choose audio')}
+        {tool === 'photo' && <>{picker('image', 'Choose photo')}{picker('image', 'Take photo', true)}</>}
+        {tool === 'video' && <>{picker('video', 'Choose video')}{picker('video', 'Capture video', true)}</>}
       </div>
-      <p>Camera options depend on your browser and device.{canStage && !recorderAvailable && ' Audio recording is unavailable here. You can choose an audio file.'}</p>
+      <p className="hint">Camera options depend on your browser and device.{canStage && tool === 'record' && !recorderAvailable && ' Audio recording is unavailable here. You can choose an audio file.'}</p>
     </>}
-    {recorder.state !== 'idle' && <div className="recording">
-      <p role="status">{recorder.state === 'requesting' ? 'Waiting for microphone permission…' : recorder.state === 'stopping' ? 'Finishing recording…' : 'Recording audio'}</p>
-      {recorder.state === 'recording' && <p><output aria-label="Elapsed recording time" aria-live="off">{Math.floor(recorder.elapsed / 60)}:{String(recorder.elapsed % 60).padStart(2, '0')} / 5:00</output></p>}
-      {recorder.state === 'recording' && <button type="button" className="primary" onClick={() => recorder.stop()}>Stop recording</button>}
-      <button type="button" onClick={() => { recorder.cancel(); setFeedback('Recording cancelled.') }}>Cancel recording</button>
+    {recording && <div className="recording" data-state={recorder.state}>
+      <div className="tape-deck live" data-rolling={recorder.state === 'recording' || undefined} aria-hidden="true"><CassetteArt playing={recorder.state === 'recording'}/></div>
+      <p role="status" className="rec-state"><i aria-hidden="true"/>{recorder.state === 'requesting' ? 'Waiting for microphone permission…' : recorder.state === 'stopping' ? 'Finishing recording…' : 'Recording audio'}</p>
+      {recorder.state === 'recording' && <p className="rec-clock"><output aria-label="Elapsed recording time" aria-live="off">{clock} / 5:00</output></p>}
+      <div className="rec-actions">
+        {recorder.state === 'recording' && <button type="button" className="primary stop-button" onClick={() => recorder.stop()}><i aria-hidden="true"/>Stop recording</button>}
+        <button type="button" onClick={() => { recorder.cancel(); setFeedback('Recording cancelled.') }}>Cancel recording</button>
+      </div>
     </div>}
-    {selection && <>
+    {selection && <div className="review" data-kind={selection.input.kind}>
       <h2>Review {assetLabels[selection.input.kind].toLowerCase()}</h2>
       <p className="attachment-name">{selection.input.filename} · {selection.input.blob.size.toLocaleString('en-GB')} bytes</p>
       {visible && <Preview key={selection.input.id} input={selection.input}/>}
@@ -176,9 +192,9 @@ export function MediaComposer({ visible, active, transfer }: { visible: boolean,
       {note && !validText(note) && <p role="alert">Use a note with up to 10,000 characters or leave it empty.</p>}
       <div className="actions">
         <button type="button" disabled={busy} onClick={() => { setSelection(undefined); setError(''); setFeedback('') }}>Remove attachment</button>
-        <button className="primary" disabled={busy || (!!note && !validText(note))}>{busy ? 'Saving…' : 'Send'} <Icon name="arrow"/></button>
+        <button className="primary stamp-button" disabled={busy || (!!note && !validText(note))}>{busy ? 'Saving…' : 'Send'} <Icon name="arrow"/></button>
       </div>
-    </>}
+    </div>}
     {busy && !selection && <p role="status">Checking the attachment…</p>}
     {error && <p role="alert">{error}</p>}
     {feedback && <p role="status">{feedback}</p>}

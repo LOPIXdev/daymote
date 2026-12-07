@@ -1,3 +1,5 @@
+import emblem from './diary/art/emblem.webp'
+
 const paths = {
   capture: 'M5 19l4-1 11-11-3-3L6 15l-1 4Zm9-12 3 3',
   inbox: 'M3 13l3-8h12l3 8v6H3v-6Zm0 0h5l2 3h4l2-3h5',
@@ -12,9 +14,7 @@ export function Icon({ name }: { name: keyof typeof paths }) {
   return <svg aria-hidden="true" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>
 }
 
+/** The Daymote emblem, used wherever a compact mark is more appropriate than the full wordmark. */
 export function Mark() {
-  return <svg aria-hidden="true" width="38" height="38" viewBox="0 0 40 40">
-    <rect width="40" height="40" rx="12" fill="#334155"/>
-    <path d="M14 11h6a9 9 0 0 1 0 18h-6z" fill="none" stroke="#f8fafc" strokeWidth="3"/>
-  </svg>
+  return <img className="emblem" src={emblem} alt="" width="38" height="38" decoding="async"/>
 }
