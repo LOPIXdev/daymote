@@ -27,6 +27,8 @@ export type NotebookProps = {
   sideTabs?: ReactNode
   retreat: Retreat
   nudge: number
+  /** Alternates when Original and Refined switch, so the live pages re-ink once. */
+  swap?: string
   onPrev?: () => void
   onNext?: () => void
   prevLabel?: string
@@ -75,7 +77,7 @@ function canvasStyle(mode: Mode, x: number): CSSProperties {
 }
 
 function Canvas({ mode, x, side, base, children }: { mode: Mode, x: number, side: 'left' | 'right', base?: number, children: ReactNode }) {
-  return <div className="pg" data-side={side} style={{ ...canvasStyle(mode, x), '--base': (base ?? 0) + 'ms' } as CSSProperties}>{children}</div>
+  return <div className="pg" data-side={side} data-mode={mode} style={{ ...canvasStyle(mode, x), '--base': (base ?? 0) + 'ms' } as CSSProperties}>{children}</div>
 }
 
 function Folio({ mode, side, n }: { mode: Mode, side: 'left' | 'right', n: number }) {
@@ -159,7 +161,7 @@ export function Notebook(props: NotebookProps) {
   }
 
   const retreating = retreat !== 'none'
-  return <div className="book-wrap" data-retreat={retreat} data-state={state} data-mode={mode} style={style}>
+  return <div className="book-wrap" data-swap={props.swap || undefined} data-retreat={retreat} data-state={state} data-mode={mode} style={style}>
     <div className="shift" data-state={state} data-mode={mode}>
       <div className="book" data-mode={mode} data-state={state} data-fx={variant} data-nudge={nudge % 2} style={bookStyle}
         role="group" aria-label={label} onPointerDown={pointerDown} onPointerUp={pointerUp}>
@@ -223,7 +225,7 @@ export function Notebook(props: NotebookProps) {
 function SinglePaper() {
   return <>
     <div className="single-base" aria-hidden="true"/>
-    <div className="single-paper paper-lines" aria-hidden="true"/>
+    <div className="single-paper paper-lines" aria-hidden="true" style={{ '--pitch': SINGLE.canvas.k * LINE, '--top': SINGLE.canvas.top } as CSSProperties}/>
   </>
 }
 

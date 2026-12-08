@@ -8,13 +8,14 @@ import { dayNumber, monthColor, monthKey, shortDate } from './diary/calendar'
 import { chooseMode, fitScale } from './diary/geometry'
 import { aboutAtoms, howToAtoms } from './diary/Intro'
 import { journalAtoms } from './diary/Journal'
-import { useElementSize } from './diary/motion'
+import { useElementSize, useMediaQuery } from './diary/motion'
 import { Notebook, type Retreat } from './diary/Notebook'
 import { useBook, type Atom } from './diary/pages'
 import { sampleAtoms } from './diary/Sample'
 import { Tray } from './diary/Tray'
 import { useArchive } from './diary/useArchive'
-import { Mark } from './Icon'
+import { Brand } from './Icon'
+import { HandArrow, HandRefresh } from './Hand'
 import { MediaDelivery } from './MediaDelivery'
 import { journalDay, matchesOriginal, shiftDay, type MemoryRecord } from './memories'
 import {
@@ -78,7 +79,25 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   const [entryError, setEntryError] = useState('')
   const [confirmSignOut, setConfirmSignOut] = useState(false)
   const [archiveOpen, setArchiveOpen] = useState(false)
+  const narrow = useMediaQuery('(max-width: 860px)')
+  const drawerOpen = archiveOpen && narrow
+  const toggle = useRef<HTMLButtonElement>(null)
+  const restoreFocus = useRef(false)
+  const drawerClose = useCallback(() => { restoreFocus.current = true; setArchiveOpen(false) }, [])
+  useEffect(() => {
+    if (drawerOpen || !restoreFocus.current) return
+    restoreFocus.current = false
+    toggle.current?.focus({ preventScroll: true })
+  }, [drawerOpen])
+  useEffect(() => {
+    if (!drawerOpen) return
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape') drawerClose() }
+    window.addEventListener('keydown', key)
+    const raf = requestAnimationFrame(() => document.querySelector<HTMLElement>('.archive-close')?.focus({ preventScroll: true }))
+    return () => { window.removeEventListener('keydown', key); cancelAnimationFrame(raf) }
+  }, [drawerOpen, drawerClose])
   const [nudge, setNudge] = useState(0)
+  const [swap, setSwap] = useState('')
   const [fly, setFly] = useState<{ id: number, rect: DOMRect, text: string, color: string } | null>(null)
   const [draftDirty, setDraftDirty] = useState(false)
   const [freshFrom, setFreshFrom] = useState<number | undefined>()
@@ -110,6 +129,12 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   // A journal address without a view is the original timeline. Panels and the cover keep the view they came from.
   const view: JournalView = route.kind === 'today' || route.kind === 'archive' || route.kind === 'entry' ? route.view ?? 'original' : lastView.current
   if (route.kind === 'today' || route.kind === 'archive' || route.kind === 'entry') lastView.current = view
+  const shownView = useRef(view)
+  useEffect(() => {
+    if (shownView.current === view) return
+    shownView.current = view
+    setSwap(value => value === 'a' ? 'b' : 'a')
+  }, [view])
 
   useEffect(() => {
     heading.current?.focus({ preventScroll: true })
@@ -297,21 +322,22 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
   return <main className="desk" data-route={route.kind} data-mode={mode} data-archive={archiveOpen || undefined}>
     <h1 ref={heading} tabIndex={-1} className="visually-hidden">{titles[route.kind]}</h1>
 
-    <a className="brand" href="#cover" aria-label="Daymote. Close the diary and return to the cover" title="Close the diary">
-      <Mark/><span>Daymote</span>
+    <a className="brand" href="#cover" inert={drawerOpen} aria-label="Daymote. Close the diary and return to the cover" title="Close the diary">
+      <Brand/>
     </a>
-    <div className="desk-tools">
+    <div className="desk-tools" inert={drawerOpen}>
       <span className={'connection ' + (online ? '' : 'offline')} role="status">{online ? 'Online' : 'Offline'}</span>
-      {target.kind !== 'cover' && !panel && <a className="tool-link" href="#cover"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M6 15h12"/></svg>Close diary</a>}
-      <a className="tool-link" href="#settings" aria-current={route.kind === 'settings' ? 'page' : undefined}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>Settings</a>
+      {target.kind !== 'cover' && !panel && <a className="tool-link hand-link" href="#cover"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="2"/><path d="M6 15h12"/></svg>Close diary</a>}
+      <a className="tool-link hand-link" href="#settings" aria-current={route.kind === 'settings' ? 'page' : undefined}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>Settings</a>
     </div>
 
-    <button className="archive-toggle" aria-expanded={archiveOpen} onClick={() => setArchiveOpen(value => !value)}><span>Archive</span></button>
-    <Archive className={archiveOpen ? 'open' : ''} today={today} selected={target.kind === 'day' ? target.day : undefined} zone={zone}
+    <button ref={toggle} className="archive-toggle" aria-expanded={archiveOpen} inert={drawerOpen} onClick={() => setArchiveOpen(value => !value)}>
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Archive</span></button>
+    <Archive className={archiveOpen ? 'open' : ''} drawer={narrow} onClose={drawerClose} today={today} selected={target.kind === 'day' ? target.day : undefined} zone={zone}
       months={archive.months} ensure={archive.ensure} retry={archive.retry} online={online} onPick={pick}/>
-    {archiveOpen && <button className="archive-scrim" aria-label="Close the archive" onClick={() => setArchiveOpen(false)}/>}
+    <button className="archive-scrim" data-open={drawerOpen || undefined} tabIndex={-1} aria-hidden="true" onClick={drawerClose}/>
 
-    {(pending.length > 0 || quarantined.length > 0 || media.jobs.length > 0 || deliveryError) && <aside className="sync-slip" aria-label="Delivery">
+    {(pending.length > 0 || quarantined.length > 0 || media.jobs.length > 0 || deliveryError) && <aside className="sync-slip" aria-label="Delivery" inert={drawerOpen}>
       <div>
         {pending.length > 0 && <p role="status">{pending.length} {pending.length === 1 ? 'entry' : 'entries'} saved on this device
           {pending.some(row => row.blocked) ? ' · Needs attention' : ' · Pending'}</p>}
@@ -320,14 +346,14 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
         {route.kind !== 'settings' && progress && <progress className="delivery-progress" aria-label="Current media upload" max={progress.total} value={progress.sent ?? undefined}/>}
         {deliveryError && <p role="alert">{deliveryError}</p>}
       </div>
-      {route.kind !== 'settings' && <a className="mini-link" href="#settings">Manage delivery</a>}
+      {route.kind !== 'settings' && <a className="mini-link hand-link" href="#settings">Manage delivery</a>}
     </aside>}
 
-    <section className="stage" aria-label="Diary desk">
+    <section className="stage" aria-label="Diary desk" inert={drawerOpen}>
       <div className="stage-inner" ref={setStage}>
         {measured && <Notebook state={target.kind === 'cover' ? 'closed' : 'open'} layout={mode} scale={scale} chapter={chapter} order={order}
           index={index} pages={pages} cover={cover} coverHint={coverHint} onOpen={openToday} label="Daymote diary" bookmark={bookmark}
-          sideTabs={sideTabs} retreat={retreat} nudge={nudge} folioStart={1}
+          sideTabs={sideTabs} retreat={retreat} nudge={nudge} swap={swap} folioStart={1}
           onPrev={canPrev ? prev : undefined} onNext={canNext ? next : undefined}
           prevLabel={hasPrevPage ? 'back' : target.kind === 'day' ? 'earlier day' : 'back'} nextLabel={hasNextPage ? 'next' : target.kind === 'day' ? 'later day' : 'next'}
           endNote={<p className="t-note end">· end of the pages ·</p>}/>}
@@ -348,8 +374,8 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
         aria-label={lastSheet.current === 'entry' ? 'Entry detail' : 'Settings'}>
         {lastSheet.current === 'entry' && <>
           <div className="sheet-bar">
-            <a ref={back} className="sheet-close" href={detailDay === today ? journalLink({ kind: 'today' }, view) : archiveLink(detailDay, view)}>Back to journal</a>
-            <button className="mini-link" disabled={!online} onClick={refresh}>↻ Refresh</button>
+            <a ref={back} className="sheet-close hand-link" href={detailDay === today ? journalLink({ kind: 'today' }, view) : archiveLink(detailDay, view)}><HandArrow/><span>Back to journal</span></a>
+            <button className="mini-link hand-link" disabled={!online} onClick={refresh}><HandRefresh/><span>Refresh</span></button>
           </div>
           {!online && <p role="status">{entry ? 'Offline. Showing the last loaded copy of this entry.' : 'Offline. Reconnect to check the server for this entry.'}</p>}
           {online && journal.status === 'loading' && <p role="status">Loading entry…</p>}
@@ -364,7 +390,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
           }}/>}
         </>}
         {lastSheet.current === 'settings' && <>
-          <div className="sheet-bar"><h2>Settings</h2><a className="sheet-close" href={closeHref}>Back to the diary</a></div>
+          <div className="sheet-bar"><h2>Settings</h2><a className="sheet-close hand-link" href={closeHref}><HandArrow/><span>Back to the diary</span></a></div>
           <section aria-labelledby="delivery" className="settings-block">
             <div className="settings-head"><h3 id="delivery">Delivery</h3>
               <button className="outlined" onClick={retryAll} disabled={!online || syncing}>{syncing ? 'Checking delivery…' : 'Retry sync'}</button></div>
@@ -387,7 +413,7 @@ export function Workspace({ route, session, online, expire, signOut, shellMessag
       </section>}
     </section>
 
-    {route.kind !== 'capture' && <Tray current={undefined}/>}
+    {route.kind !== 'capture' && <Tray current={undefined} inert={drawerOpen}/>}
     {fly && <FlyTab key={fly.id} fly={fly} scale={scale} onDone={() => setFly(null)}/>}
   </main>
 }

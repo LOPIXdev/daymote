@@ -15,8 +15,8 @@ const tools: { tool: CaptureTool, label: string }[] = [
 ]
 
 /** The stationery tray on the desk. Every capture method is one tap away, with no menu in between. */
-export function Tray({ current }: { current?: CaptureTool }) {
-  return <nav className="tray" aria-label="Capture">
+export function Tray({ current, inert }: { current?: CaptureTool, inert?: boolean }) {
+  return <nav className="tray" aria-label="Capture" inert={inert}>
     {tools.map(entry => <a key={entry.tool} className="tray-tool" data-tool={entry.tool} href={captureLink(entry.tool)}
       aria-current={current === entry.tool || (entry.tool === 'write' && current === 'dictate') ? 'true' : undefined}
       aria-label={entry.tool === 'record' ? 'Record audio' : entry.label}>

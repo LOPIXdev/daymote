@@ -19,7 +19,7 @@ export function CopyText({ text, label = 'Copy' }: { text: string, label?: strin
     try { await navigator.clipboard.writeText(text); setFeedback('Copied.') }
     catch { setFeedback('Select the text to copy it manually.') }
   }
-  return <span className="copy-action"><button onClick={copy}><Icon name="copy"/>{label}</button><span role="status">{feedback}</span></span>
+  return <span className="copy-action"><button className="hand-link" onClick={copy}><Icon name="copy"/>{label}</button><span role="status">{feedback}</span></span>
 }
 
 function Metadata({ item, zone, includeDay = false }: { item: TimelineItem, zone: string, includeDay?: boolean }) {
@@ -87,7 +87,7 @@ export function EntryDetail({ item, zone, access, view, canDelete, refresh, remo
     catch (cause) { setDialogError(errorMessage(cause)); onError(cause) }
     finally { deleting.current = false; setBusy(false) }
   }
-  return <article className="panel entry" data-id={itemId(item)}>
+  return <article className="panel entry detail" data-id={itemId(item)}>
     <Metadata item={item} zone={zone}/>
     <dl className="entry-times">
       <dt>Captured</dt><dd>{Number.isFinite(Date.parse(memoryOf(item).captured_at)) ? <time dateTime={memoryOf(item).captured_at}>
@@ -97,7 +97,7 @@ export function EntryDetail({ item, zone, access, view, canDelete, refresh, remo
         {dayLabel(journalDay(item.record.received_at, zone))} · {localTime(item.record.received_at, zone)}
       </time></dd></>}
     </dl>
-    <h2>{view === 'refined' && revision ? 'Refined' : 'Original'}</h2>
+    <h2 className="entry-heading">{view === 'refined' && revision ? 'Refined' : 'Original'}</h2>
     <EntryContent item={item} access={access} detail view={view}/>
     {item.kind === 'synced' && <RevisionEditor record={item.record} visible={view === 'refined'} csrf={access.csrf} canSave={canDelete}
       active={access.active} expire={access.expire} refresh={refresh} seed={seed} onEditing={setEditing} onSaved={saved}/>}

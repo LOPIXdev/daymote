@@ -1,5 +1,7 @@
 # UX.1 · The Living Diary
 
+UX.2 later refined this interface; see [UX.2](ux2-final-polish.md) for the current sign-in, bookmarks, archive drawer and phone layout.
+
 UX.1 replaces the web client's presentation with one handcrafted interface: a warm stationery desk with a leather notebook, a month-folder archive on the left edge and a capture tray along the bottom. It changes no backend route, schema, authentication rule, sync path, media transfer or AI behavior. Only `web/` changed. Android and Wear are untouched.
 
 ## What the owner sees

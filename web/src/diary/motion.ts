@@ -11,6 +11,19 @@ export function usePrefersReducedMotion() {
   return reduced
 }
 
+/** Tracks a media query, for layout decisions that CSS alone cannot make (for example making a drawer modal). */
+export function useMediaQuery(query: string) {
+  const [matches, setMatches] = useState(() => matchMedia(query).matches)
+  useEffect(() => {
+    const list = matchMedia(query)
+    const update = () => setMatches(list.matches)
+    update()
+    list.addEventListener('change', update)
+    return () => list.removeEventListener('change', update)
+  }, [query])
+  return matches
+}
+
 /** Pixels per book unit that fit the book into its stage, kept in sync with the stage size. */
 export function useElementSize<T extends HTMLElement>() {
   const [node, setNode] = useState<T | null>(null)

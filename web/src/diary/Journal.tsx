@@ -1,3 +1,4 @@
+import { HandRefresh } from '../Hand'
 import type { ReactNode } from 'react'
 import { itemId, journalContent, memoryOf, type TimelineItem } from '../day'
 import { mediaStatusLabel } from '../MediaDelivery'
@@ -39,9 +40,13 @@ export function entryAtoms(entry: EntryView, mode: Mode): Atom[] {
   const fresh = entry.fresh ? ' fresh' : ''
   // One attachment with a short text sits beside it, like a snapshot with a caption written next to it.
   const sole = entry.assets.length === 1 ? entry.assets[0] : undefined
-  const soleLines = sole ? (sole.kind === 'image' ? 10 : sole.kind === 'audio' ? 9 : 10) : 0
-  const narrow = sole?.kind === 'image' ? 290 : 250
-  const beside = mode === 'spread' && !!sole && !!text && text.length <= 260 && measureLines('t-hand', text, narrow) <= soleLines
+  // Phones use the compact variants of the same objects (about 80% size), so they take fewer lines and more memories share a page.
+  const compact = mode === 'single'
+  const lines = { image: compact ? 8 : 10, audio: compact ? 8 : 9, video: compact ? 8 : 10 }
+  const soleLines = sole ? lines[sole.kind] : 0
+  const narrow = compact ? 188 : sole?.kind === 'image' ? 290 : 250
+  const beside = !!sole && !!text && (mode === 'spread' ? text.length <= 260 : sole.kind === 'image' && text.length <= 110)
+    && measureLines('t-hand', text, narrow) <= soleLines
   if (beside && sole) {
     atoms.push({ key: id + ':row', lines: soleLines, render: () => <div className={'photo-row' + fresh} data-kind={sole.kind}>
       <p className="t-hand narrow">{text}</p>{sole.node(entry.time)}</div> })
@@ -53,10 +58,10 @@ export function entryAtoms(entry: EntryView, mode: Mode): Atom[] {
         atoms.push({ key: id + ':prints:' + pair[0].id, lines: 10, render: () => <div className={'prints' + (pair.length === 2 ? ' duo' : '') + fresh}>{pair.map(a => <div key={a.id}>{a.node(entry.time)}</div>)}</div> })
       }
     } else {
-      for (const a of images) atoms.push({ key: id + ':print:' + a.id, lines: 10, render: () => <div className={'prints' + fresh}>{a.node(entry.time)}</div> })
+      for (const a of images) atoms.push({ key: id + ':print:' + a.id, lines: lines.image, render: () => <div className={'prints' + fresh}>{a.node(entry.time)}</div> })
     }
     for (const a of others) {
-      atoms.push({ key: id + ':' + a.kind + ':' + a.id, lines: a.kind === 'audio' ? 9 : 10, render: () => <div className={'reel-slot ' + a.kind + fresh}>{a.node(entry.time)}</div> })
+      atoms.push({ key: id + ':' + a.kind + ':' + a.id, lines: lines[a.kind], render: () => <div className={'reel-slot ' + a.kind + fresh}>{a.node(entry.time)}</div> })
     }
   }
   if (entry.note) {
@@ -107,7 +112,7 @@ function DayHeader({ day, zone, view, count, online, refresh, copy, provisional 
   const [y, m, d] = day.split('-').map(Number)
   return <header className="day-head">
     <p className="t-caps"><span>{weekdayShort(day)} · {view === 'refined' ? 'Refined' : 'Original'}</span>
-      <button className="mini-link" disabled={!online} onClick={refresh}>↻ Refresh</button></p>
+      <button className="mini-link hand-link" disabled={!online} onClick={refresh}><HandRefresh/><span>Refresh</span></button></p>
     <h2 className="t-title" id="journal-heading"><time dateTime={day} aria-label={dayLabel(day)}>{d} {MONTHS[m - 1]}</time></h2>
     <p className="meta"><span>{y} · {zone}{provisional ? ' (provisional)' : ''} · {count} {count === 1 ? 'memory' : 'memories'}</span>
       {copy && <CopyText text={copy} label="Copy day"/>}</p>

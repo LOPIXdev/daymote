@@ -19,8 +19,8 @@ export const SPREAD = {
 
 export const SINGLE = {
   w: 1048, h: 1417,
-  /** One page. Canvas units are 2.485 book units, so type stays readable on a phone. */
-  canvas: { w: 340, lines: 16, top: 130, x: 176, k: 845 / 340 },
+  /** One page. A canvas unit is 2.11 book units: on a phone that sets the handwriting at about 21px on a 20px rule, with 19 lines and 400 units of width per page. */
+  canvas: { w: 400, lines: 19, top: 112, x: 176, k: 845 / 400 },
   /** The top sheet of the endpaper art: where a turning leaf and the ruled lines live. */
   paper: { x: 133, y: 25, w: 910, h: 1362 },
   folio: { y: 1318 },
@@ -38,12 +38,12 @@ export function geometry(mode: Mode) {
 /** Scale (book units to pixels) that fits the book into a stage with breathing room. */
 export function fitScale(mode: Mode, width: number, height: number) {
   const g = geometry(mode)
-  const pad = mode === 'spread' ? { x: 0.985, y: 0.9 } : { x: 0.97, y: 0.9 }
+  const pad = mode === 'spread' ? { x: 0.9, y: 0.9 } : { x: 0.97, y: 0.84 }
   return Math.min((width * pad.x) / g.w, (height * pad.y) / g.h)
 }
 
 /** The spread is used only when the book can still show comfortably readable handwriting. */
 export function chooseMode(width: number, height: number): Mode {
   // Below this scale the handwriting on a spread gets too small to read comfortably, so one page is shown instead.
-  return fitScale('spread', width, height) >= 0.46 ? 'spread' : 'single'
+  return fitScale('spread', width, height) >= 0.43 ? 'spread' : 'single'
 }

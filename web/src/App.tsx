@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { logout, requiresLogin, type Login } from './api'
-import { Mark } from './Icon'
+import { Brand } from './Icon'
 import { readRoute } from './navigation'
 import { SignIn } from './SignIn'
 import { Workspace } from './Workspace'
@@ -77,7 +77,7 @@ export function App() {
     {session ? <Workspace key={session.generation} session={session} online={online} route={route} expire={expire}
       signOut={signOut} shellMessage={shellMessage}/>
       : <main className="locked" ref={main}>
-        <div className="locked-bar"><span className="brand"><Mark/><span>Daymote</span></span>
+        <div className="locked-bar"><span className="brand" role="img" aria-label="Daymote"><Brand/></span>
           <span className={'connection ' + (online ? '' : 'offline')} role="status">{online ? 'Online' : 'Offline'}</span></div>
         <h1 ref={privateHeading} tabIndex={-1} className="visually-hidden">Private journal</h1>
         {notice && <p role="alert" className="login-notice">{notice}</p>}

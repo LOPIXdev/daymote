@@ -74,7 +74,7 @@ export function Composer({ visible, save, delivery, dictation = false, onSaved, 
     </details>
     {error && <p role="alert">{error}</p>}
     <div className="actions">
-      <span role="status">{hint || (sent ? delivery(sent)
+      <span role="status" className={hint || sent ? undefined : 'kbd-hint'}>{hint || (sent ? delivery(sent)
         : <><kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'}</kbd> + <kbd>Enter</kbd> to send</>)}</span>
       <button className="primary stamp-button" disabled={busy || !valid}>{busy ? 'Saving…' : 'Send'} <Icon name="arrow"/></button>
     </div>

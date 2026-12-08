@@ -169,6 +169,109 @@ try {
   }
 
   {
+    // UX.2 login: no rope, truthful privacy copy, and a demo entry that is honestly unavailable (not a control).
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+    const page = await context.newPage()
+    await page.goto(origin + '/')
+    await page.getByLabel('Owner credential').waitFor()
+    assert.equal(await page.locator('.login-string, .eyelet').count(), 0, 'the rope and its eyelet are gone')
+    assert.equal(await page.getByText('Nothing leaves this device').count(), 0, 'the inaccurate privacy claim is gone')
+    const demo = page.locator('.demo-stub')
+    await demo.getByText('Enter the demo').waitFor()
+    await demo.getByText('60-minute temporary session').waitFor()
+    await demo.getByText('No account needed. Your changes are temporary.').waitFor()
+    await demo.getByText('Coming soon').waitFor()
+    assert.equal(await demo.locator('a, button, input, [tabindex], [role="button"], [role="link"]').count(), 0, 'the demo stub offers no control')
+    assert.equal(await page.locator('.brand-plate .brandmark').isVisible(), true, 'the horizontal brandmark is shown on the login bar')
+    await context.close()
+  }
+
+  {
+    // UX.2 desktop: archive tabs stay anchored to the left edge while hovered, the ribbons stay on screen.
+    const { context, page, errors } = await newPage()
+    await page.locator('.cover-hit').click()
+    await page.waitForFunction(() => location.hash === '#today')
+    await settled(page)
+    const tab = page.locator('.folder-tab').nth(2)
+    const rest = await tab.boundingBox()
+    await tab.hover(); await page.waitForTimeout(700)
+    const hot = await tab.boundingBox()
+    assert.ok(hot.x <= 0 && rest.x <= 0, `the folder reaches the screen edge at rest (${rest.x}) and on hover (${hot.x})`)
+    assert.ok(hot.width > rest.width, 'hover widens the folder')
+    assert.ok(Math.abs(hot.y - rest.y) < 1.5 && hot.height === rest.height, 'neighbours and the tab itself do not shift')
+    await page.keyboard.press('Tab')
+    for (const label of ['Original Timeline', 'Refined Journal']) {
+      const box = await page.getByRole('link', { name: label }).boundingBox()
+      assert.ok(box.x + box.width <= 1440 && box.width > 40, label + ' ribbon is on screen')
+    }
+    assert.equal(await page.getByRole('link', { name: 'Original Timeline' }).evaluate(el => getComputedStyle(el).writingMode), 'horizontal-tb', 'ribbon labels read horizontally')
+    // Hand-drawn navigation: no default purple underlined links.
+    await page.locator('.t-hand').first().click()
+    await page.locator('a[href^="#entry/"]').first().click()
+    await page.waitForFunction(() => location.hash.startsWith('#entry/'))
+    const back = page.getByRole('link', { name: 'Back to journal' })
+    await back.waitFor()
+    assert.equal(await back.evaluate(el => getComputedStyle(el).textDecorationLine), 'none', 'Back to journal is an ink link, not a default underline')
+    assert.equal(await back.locator('svg.hand-arrow').count(), 1, 'a hand-drawn arrow')
+    assert.equal(await page.locator('.loose-sheet').getByRole('button', { name: 'Refresh' }).locator('svg.hand-refresh').count(), 1, 'a hand-drawn refresh')
+    assert.deepEqual(errors, [])
+    await context.close()
+  }
+
+  for (const width of [320, 360, 390, 430]) {
+    // UX.2 phone: readable Archive tab, modal drawer, density, capture, no overflow, no loss.
+    const height = width === 320 ? 640 : 844
+    const { context, page, errors } = await newPage({ viewport: { width, height }, isMobile: true, hasTouch: true })
+    const overflow = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.body.scrollWidth <= innerWidth)
+    await page.locator('.cover-hit').tap()
+    await page.waitForFunction(() => location.hash === '#today')
+    await settled(page)
+    const toggle = page.locator('.archive-toggle')
+    const style = await toggle.evaluate(el => ({ mode: getComputedStyle(el).writingMode, transform: getComputedStyle(el).transform }))
+    assert.deepEqual(style, { mode: 'horizontal-tb', transform: 'none' }, 'the Archive label is naturally readable')
+    assert.ok((await toggle.boundingBox()).y <= 1, 'the Archive tab hangs from the top edge')
+    await toggle.tap()
+    await page.locator('.archive.open').waitFor()
+    await page.waitForTimeout(500)
+    assert.equal(await page.evaluate(() => document.querySelector('.stage').inert && document.querySelector('.tray').inert), true, 'the page behind the drawer is inert')
+    assert.equal(await page.evaluate(() => document.activeElement?.className), 'archive-close', 'focus moves into the drawer')
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('.archive.open'))
+    assert.equal(await page.evaluate(() => document.activeElement?.className.includes('archive-toggle')), true, 'focus returns to the Archive tab')
+    assert.equal(await page.locator('.archive').evaluate(el => el.inert), true, 'a closed drawer is not reachable')
+    await toggle.tap()
+    await page.locator('.archive.open').waitFor()
+    await page.waitForTimeout(500)
+    await page.locator('.folder[data-open] .slip').nth(1).tap()
+    await page.waitForFunction(() => !document.querySelector('.archive.open') && location.hash.startsWith('#archive/'))
+    await settled(page)
+    assert.equal(await page.locator('.book').getAttribute('data-mode'), 'single')
+    assert.ok(await overflow(), 'no horizontal overflow on the notebook')
+    assert.equal(await page.getByRole('link', { name: 'Original Timeline' }).evaluate(el => getComputedStyle(el).writingMode), 'horizontal-tb', 'phone ribbons read horizontally')
+    await page.goto(origin + '/#today'); await settled(page)
+    // Density: short memories share the first page, and the day takes few pages without losing anything.
+    assert.ok(await page.locator('.pg .head').count() >= 2, 'at least two memories share the first phone page')
+    const total = Number(/of (\d+)/.exec(await page.locator('.pager').textContent())?.[1])
+    assert.ok(total >= 3 && total <= 7, 'a long day paginates compactly: ' + total)
+    // Rapid navigation settles on the last page and shows the end of the long text.
+    for (let i = 0; i < total + 2; i++) await page.keyboard.press('ArrowRight')
+    await settled(page)
+    assert.match(await page.locator('.pager').textContent(), new RegExp(`page ${total} of ${total}`, 'i'))
+    // Capture on a phone: even tool row with touch-sized targets, text save returns to the diary.
+    await page.getByRole('link', { name: 'Write' }).first().tap()
+    await page.getByLabel('Your thought').waitFor()
+    for (const tool of await page.locator('.tool-rail .tool').all()) assert.ok((await tool.boundingBox()).height >= 44, 'tool targets are touch sized')
+    assert.ok(await overflow(), 'no horizontal overflow in capture')
+    await page.getByLabel('Your thought').fill('Phone line ' + width)
+    await page.getByRole('button', { name: /^Send/ }).tap()
+    await page.waitForFunction(() => location.hash === '#today')
+    await page.getByText('Phone line ' + width).first().waitFor()
+    assert.ok(await overflow(), 'no horizontal overflow after saving')
+    assert.deepEqual(errors, [])
+    await context.close()
+  }
+
+  {
     // Reduced motion: no turning leaves or ghosts, and navigation still works.
     const { context, page, errors } = await newPage({ reducedMotion: 'reduce' })
     await page.locator('.cover-hit').click()

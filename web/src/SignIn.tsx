@@ -25,9 +25,7 @@ export function SignIn({ onLogin }: { onLogin: (session: Login) => void }) {
   }
   return <section className="login-scene" aria-label="Sign in">
     <div className="login-cover" aria-hidden="true"><img src={art.cover} alt="" width="992" height="1411" decoding="async"/></div>
-    <svg className="login-string" viewBox="0 0 160 120" aria-hidden="true" focusable="false"><path d="M0 8C50 4 70 60 110 70c20 5 34 8 48 20" fill="none" stroke="#6b4a33" strokeWidth="3" strokeLinecap="round"/></svg>
     <form className="login-tag" onSubmit={submit}>
-      <span className="eyelet" aria-hidden="true"/>
       <p className="whisper">This diary is private.</p>
       <h2>Sign in to your workspace</h2>
       <p className="lede">Use your owner credential to capture thoughts and open your private journal.</p>
@@ -35,7 +33,16 @@ export function SignIn({ onLogin }: { onLogin: (session: Login) => void }) {
       <input id="credential" type="password" autoComplete="current-password" value={secret} required onChange={e => setSecret(e.target.value)} />
       {error && <p role="alert">{error}</p>}
       <button className="primary stamp-button" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'} <Icon name="arrow" /></button>
-      <p className="tiny"><Icon name="lock"/> Only you hold the key. Nothing leaves this device until you capture it.</p>
+      <p className="tiny"><Icon name="lock"/> Only the owner credential opens this diary. Entries are kept on your Daymote server.</p>
+      <aside className="demo-stub" aria-label="Demo, coming soon">
+        <span className="demo-perf" aria-hidden="true"/>
+        <div className="demo-copy">
+          <b>Enter the demo</b>
+          <span>60-minute temporary session</span>
+          <small>No account needed. Your changes are temporary.</small>
+        </div>
+        <span className="demo-soon">Coming soon</span>
+      </aside>
     </form>
   </section>
 }

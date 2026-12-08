@@ -1,3 +1,4 @@
+import { art } from './diary/art'
 import emblem from './diary/art/emblem.webp'
 
 const paths = {
@@ -17,4 +18,12 @@ export function Icon({ name }: { name: keyof typeof paths }) {
 /** The Daymote emblem, used wherever a compact mark is more appropriate than the full wordmark. */
 export function Mark() {
   return <img className="emblem" src={emblem} alt="" width="38" height="38" decoding="async"/>
+}
+
+/** The horizontal Daymote brandmark on a dark leather plate (its white "Day" needs it), or the emblem alone on narrow screens. */
+export function Brand() {
+  return <span className="brand-plate">
+    <img className="brandmark" src={art.brandmark} alt="" width="1312" height="356" decoding="async"/>
+    <img className="emblem" src={emblem} alt="" width="38" height="38" decoding="async"/>
+  </span>
 }

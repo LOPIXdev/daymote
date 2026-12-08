@@ -14,12 +14,16 @@ type Props = {
   onPick: (day: string, origin: HTMLElement) => void
   /** Whether the diary is open to a day. Today and the selected day stay marked even when empty. */
   className?: string
+  /** Narrow screens: the archive is a closed drawer until opened. */
+  drawer?: boolean
+  onClose?: () => void
 }
 
 const FIRST_YEAR = 2000
 const pad = (n: number) => String(n).padStart(2, '0')
 
-export function Archive({ today, selected, months, ensure, retry, online, onPick, className }: Props) {
+export function Archive({ today, selected, months, ensure, retry, online, onPick, className, drawer, onClose }: Props) {
+  const open_ = (className ?? '').includes('open')
   const focusYear = Number((selected ?? today).slice(0, 4))
   const [year, setYear] = useState(focusYear)
   const [openKey, setOpenKey] = useState<string | undefined>(monthKey(selected ?? today))
@@ -52,7 +56,13 @@ export function Archive({ today, selected, months, ensure, retry, online, onPick
     return Array.from({ length: last }, (_, i) => `${year}-${pad(last - i)}`)
   }, [year, currentYear, currentMonth])
 
-  return <nav className={'archive ' + (className ?? '')} aria-label="Journal archive">
+  return <nav className={'archive ' + (className ?? '')} aria-label="Journal archive" inert={drawer && !open_}>
+    <header className="archive-head">
+      <span className="archive-title">Archive</span>
+      <button className="archive-close" onClick={onClose} aria-label="Close the archive">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M5 5c5 4 9 9 14 14M19 5C14 9 10 14 5 19"/></svg>
+      </button>
+    </header>
     <button className="today-tab" data-selected={selected === today || undefined} onClick={event => onPick(today, event.currentTarget)}
       aria-current={selected === today ? 'date' : undefined}>
       <span className="today-sun" aria-hidden="true"/>
@@ -77,7 +87,7 @@ export function Archive({ today, selected, months, ensure, retry, online, onPick
         if (open && selected && monthKey(selected) === key) days.add(selected)
         const list = [...days].sort((a, b) => dayNumber(b) - dayNumber(a))
         const label = MONTHS[Number(key.slice(5, 7)) - 1]
-        return <li key={key} className="folder" data-open={open || undefined} style={{ '--c': monthColor(key) } as CSSProperties}>
+        return <li key={key} className="folder" data-open={open || undefined} style={{ '--c': monthColor(key), '--n': keys.indexOf(key) } as CSSProperties}>
           <h2>
             <button className="folder-tab" aria-expanded={open} aria-controls={sheetId} onClick={() => setOpenKey(open ? undefined : key)}>
               <span className="month">{label}</span>

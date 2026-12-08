@@ -1,3 +1,4 @@
+import { HandArrow } from './Hand'
 import { useCallback, useRef } from 'react'
 import { Composer } from './Composer'
 import type { MemoryCreate } from './memories'
@@ -38,7 +39,7 @@ export function Capture({ tool, visible, save, delivery, transfer, active, onSav
         {captureTools.map(entry => <a key={entry.tool} className="tool" href={captureLink(entry.tool)} data-tool={entry.tool}
           aria-current={active_ === entry.tool ? 'true' : undefined}><ToolIcon tool={entry.tool}/><b>{entry.label}</b><small>{entry.hint}</small></a>)}
       </div>
-      <a className="sheet-close" href={closeHref}>Back to the diary</a>
+      <a className="sheet-close hand-link" href={closeHref}><HandArrow/><span>Back to the diary</span></a>
     </>}
     <div className="surface">
       <Composer visible={visible && tool === 'write'} save={save} delivery={delivery} onSaved={onSaved} onDirty={writeDirty}/>
@@ -46,8 +47,8 @@ export function Capture({ tool, visible, save, delivery, transfer, active, onSav
       <MediaComposer visible={visible && tool === 'record'} tool="record" active={active} transfer={transfer} onSaved={onSaved} onDirty={recordDirty}/>
       <MediaComposer visible={visible && tool === 'photo'} tool="photo" active={active} transfer={transfer} onSaved={onSaved} onDirty={photoDirty}/>
       <MediaComposer visible={visible && tool === 'video'} tool="video" active={active} transfer={transfer} onSaved={onSaved} onDirty={videoDirty}/>
-      {visible && tool === 'write' && <a className="swap" href={captureLink('dictate')}>Dictate instead</a>}
-      {visible && tool === 'dictate' && <a className="swap" href={captureLink('write')}>Type instead</a>}
+      {visible && tool === 'write' && <a className="swap hand-link" href={captureLink('dictate')}>Dictate instead</a>}
+      {visible && tool === 'dictate' && <a className="swap hand-link" href={captureLink('write')}>Type instead</a>}
     </div>
   </section>
 }
