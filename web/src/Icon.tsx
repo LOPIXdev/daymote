@@ -20,10 +20,10 @@ export function Mark() {
   return <img className="emblem" src={emblem} alt="" width="38" height="38" decoding="async"/>
 }
 
-/** The horizontal Daymote brandmark on a dark leather plate (its white "Day" needs it), or the emblem alone on narrow screens. */
+/** The official horizontal DayMote mark with no plate. It tilts toward the cursor on hover; phones show the emblem alone. */
 export function Brand() {
   return <span className="brand-plate">
-    <img className="brandmark" src={art.brandmark} alt="" width="1312" height="356" decoding="async"/>
+    <img className="brandmark" src={art.brandmark} alt="" width="1000" height="271" decoding="async"/>
     <img className="emblem" src={emblem} alt="" width="38" height="38" decoding="async"/>
   </span>
 }
