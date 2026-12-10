@@ -4,7 +4,9 @@
   <p><strong>Capture first. Organize later.</strong></p>
   <p>
     <a href="https://projects.lopix.dev/live/daymote-demo/"><img src="https://img.shields.io/badge/Experience_the_Live_Demo-B84463?style=for-the-badge" alt="Experience the live demo" /></a>
-    <img src="https://img.shields.io/badge/Project_Page-Coming_soon-9A795A?style=for-the-badge" alt="Project page — coming soon" />
+    <a href="https://projects.lopix.dev/daymote">
+  <img src="https://img.shields.io/badge/PROJECT_PAGE-A18367?style=for-the-badge" alt="Project Page"/>
+</a>
     <a href="https://github.com/LOPIXdev/daymote-demo"><img src="https://img.shields.io/badge/Demo_Repository-34313F?style=for-the-badge&logo=github&logoColor=white" alt="Demo repository" /></a>
   </p>
   <!-- When the project page is published, replace its badge with a link to the verified project page URL. -->
